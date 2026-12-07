@@ -1,0 +1,40 @@
+﻿{% set title = 'Вход — Steam Achievement Tracker' %}
+{% include '_head.html' %}
+<div class="login-wrap">
+  <div class="login-card">
+    <div class="login-header">
+      <div class="login-badge">Steam Web API</div>
+      <h1>Подключите свой Steam</h1>
+      <p class="muted">Введите SteamID64 (или ссылку на профиль) и Steam Web API Key. Данные сохраняются в сессии/БД — повторно вводить не нужно, пока не выйдете.</p>
+    </div>
+
+    {% if error %}
+      <div class="alert alert-error">{{ error }}</div>
+    {% endif %}
+
+    <form method="post" action="/login" class="form">
+      <label class="field">
+        <span class="label">SteamID64 или ссылка на профиль</span>
+        <input class="input" type="text" name="steam_id" placeholder="7656119... или https://steamcommunity.com/profiles/..." value="{{ steam_id or '' }}" required>
+        <span class="hint">Профиль и игровые данные (Game details) должны быть публичными.</span>
+      </label>
+
+      <label class="field">
+        <span class="label">Steam Web API Key</span>
+        <input class="input" type="password" name="api_key" placeholder="Ваш API key" value="{{ api_key_default or '' }}" required>
+        <span class="hint">Где взять: <a href="https://steamcommunity.com/dev/apikey" target="_blank" rel="noopener">steamcommunity.com/dev/apikey</a></span>
+      </label>
+
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary">Войти и загрузить игры</button>
+      </div>
+    </form>
+
+    <div class="login-notes">
+      <div class="note-item"><span class="dot"></span><span>Регион Store API: CIS (<code>cc=ru</code>).</span></div>
+      <div class="note-item"><span class="dot"></span><span>Игры без достижений скрываются автоматически.</span></div>
+      <div class="note-item"><span class="dot"></span><span>После входа запустится первичная синхронизация (может занять пару минут для большой библиотеки).</span></div>
+    </div>
+  </div>
+</div>
+{% include '_foot.html' %}

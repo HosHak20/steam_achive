@@ -1,0 +1,257 @@
+﻿{% set title = game.name ~ ' — Steam Achievement Tracker' %}
+{% include '_head.html' %}
+
+<div class="breadcrumbs"><a href="/">← К дашборду</a></div>
+
+<section class="game-hero">
+  <div class="game-hero-cover">
+    {% if game.header_image %}
+      <img src="{{ game.header_image }}" alt="{{ game.name }}">
+    {% else %}
+      <div class="cover-placeholder big">🎮</div>
+    {% endif %}
+  </div>
+  <div class="game-hero-body">
+    <div class="game-hero-top">
+      <h1 class="game-hero-title">{{ game.name }}</h1>
+      <div class="badges">
+        {% if game.now_playing %}<span class="badge badge-blue" id="badge-now-playing">Прохожу сейчас</span>{% endif %}
+        {% if (stats.total > 0 and stats.unlocked >= stats.total) or game.manual_completed %}<span class="badge badge-green">100%</span>{% endif %}
+      </div>
+    </div>
+    <div class="game-hero-meta muted">
+      <span><strong>{{ '%.1f'|format((game.playtime_forever or 0) / 60) }}</strong> ч в игре</span>
+      <span>·</span>
+      <span><strong>{{ stats.unlocked }}</strong> / <strong>{{ stats.total }}</strong> достижений (достижимых)</span>
+      {% if stats.totalRaw != stats.total %}
+        <span>·</span>
+        <span title="Общий прогресс включая недостижимые">фактически: {{ stats.unlockedRaw }}/{{ stats.totalRaw }} ({{ '%.1f'|format(stats.rawPct) }}%)</span>
+      {% endif %}
+      {% if game.hltb_main_hours %}
+        <span>·</span>
+        <span>HLTB: ~<strong>{{ game.hltb_main_hours }}</strong> ч до 100% <span class="muted">(оценка)</span></span>
+      {% else %}
+        <span>·</span>
+        <span>HLTB: <span class="muted">нет данных</span></span>
+      {% endif %}
+    </div>
+    {% if genres and genres|length %}
+      <div class="genre-tags">
+        {% for g in genres %}<span class="tag">{{ g }}</span>{% endfor %}
+      </div>
+    {% endif %}
+
+    <div class="game-progress-block">
+      <div class="game-progress-labels">
+        <span>Прогресс (без недостижимых)</span>
+        <span class="pct-num {% if stats.total>0 and stats.unlocked>=stats.total %}green{% endif %}">{{ '%.2f'|format(stats.pct) }}%</span>
+      </div>
+      <div class="progress-bar"><div class="progress-fill {% if stats.total>0 and stats.unlocked>=stats.total %}green{% endif %}" style="width:{{ [100, stats.pct]|min }}%"></div></div>
+      <div class="muted small" style="margin-top:6px;">Осталось: <strong>{{ stats.remaining }}</strong> достижений</div>
+    </div>
+
+    <div class="game-actions">
+      <button class="btn btn-primary btn-small" id="btn-now-playing" onclick="toggleNowPlaying({{ game.appid }})">
+        {{ 'Убрать из «Прохожу сейчас»' if game.now_playing else 'Отметить как «Прохожу сейчас»' }}
+      </button>
+      <button class="btn btn-ghost btn-small" id="btn-manual-complete" onclick="toggleManualComplete({{ game.appid }})">
+        {{ 'Снять отметку «Пройдена»' if game.manual_completed else 'Отметить как пройденную (вручную)' }}
+      </button>
+      <button class="btn btn-ghost btn-small" onclick="refreshGuides({{ game.appid }})" id="btn-refresh-guides">Обновить гайды/лайфхаки</button>
+      <a class="btn btn-ghost btn-small" href="https://store.steampowered.com/app/{{ game.appid }}" target="_blank" rel="noopener">Steam Store</a>
+      <a class="btn btn-ghost btn-small" href="https://steamcommunity.com/stats/{{ game.appid }}/achievements" target="_blank" rel="noopener">Статистика Steam</a>
+    </div>
+  </div>
+</section>
+
+{% if dlc_info and dlc_info|length %}
+<section class="panel">
+  <div class="panel-header">
+    <div>
+      <h2>DLC / достижения DLC</h2>
+      <p class="muted">Список DLC из Store API. Владение определяется по вашей библиотеке. Привязка конкретного достижения к DLC через API неоднозначна — при сомнении пометьте достижение вручную (статус/причина/заметка в гайде) как «требует проверки».</p>
+    </div>
+  </div>
+  <div class="dlc-groups">
+    <div class="dlc-group">
+      <h3 class="dlc-group-title">DLC куплено / в библиотеке <span class="muted">({{ dlc_info|selectattr('owned')|list|length }})</span></h3>
+      <div class="dlc-list">
+        {% set owned_dlc = dlc_info|selectattr('owned')|list %}
+        {% if not owned_dlc %}<div class="muted small">Нет купленных DLC из списка (или не обнаружено).</div>{% endif %}
+        {% for d in owned_dlc %}
+          <a class="dlc-item" href="https://store.steampowered.com/app/{{ d.appid }}" target="_blank" rel="noopener">
+            <span class="badge badge-green">Куплено</span>
+            <span>{{ d.name }} (appid {{ d.appid }})</span>
+          </a>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="dlc-group">
+      <h3 class="dlc-group-title">DLC не куплено <span class="muted">({{ dlc_info|rejectattr('owned')|list|length }})</span></h3>
+      <div class="dlc-list">
+        {% set not_owned_dlc = dlc_info|rejectattr('owned')|list %}
+        {% if not not_owned_dlc %}<div class="muted small">Все DLC из списка куплены.</div>{% endif %}
+        {% for d in not_owned_dlc %}
+          <a class="dlc-item" href="https://store.steampowered.com/app/{{ d.appid }}" target="_blank" rel="noopener">
+            <span class="badge badge-dim">Не куплено</span>
+            <span>{{ d.name }} (appid {{ d.appid }})</span>
+          </a>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+</section>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-header">
+    <div>
+      <h2>Достижения</h2>
+      <p class="muted">Нажмите на достижение, чтобы открыть карточку: гайд (RU/EN), лайфхаки, чек-лист, скриншоты.</p>
+    </div>
+    <div class="ach-controls">
+      <label class="filter check"><input type="checkbox" id="filter-remaining" onchange="applyAchFilter()"> <span>Только оставшиеся</span></label>
+      <label class="filter check"><input type="checkbox" id="filter-unachievable" onchange="applyAchFilter()"> <span>Показать недостижимые</span></label>
+      <span class="muted small" id="ach-count"></span>
+    </div>
+  </div>
+
+  <div class="ach-grid" id="ach-grid">
+    {% for a in achievements %}
+      {% set icon = a.icon_local or a.icon or '' %}
+      {% set iconGray = a.icon_gray_local or a.icon_gray or icon %}
+      {% set hasGuide = (a.guide_en or a.guide_ru or a.guide_url) %}
+      {% set hacks = a.lifehacks or [] %}
+      {% set hasHacks = hacks|length > 0 %}
+      {% set isHidden = a.hidden and not a.achieved %}
+      {% set desc = a.description or ('Скрытое достижение' if a.hidden else '') %}
+      <button class="ach-card {% if a.achieved %}achieved{% else %}locked{% endif %} {% if a.unachievable %}is-unachievable{% endif %}"
+        data-achieved="{{ 1 if a.achieved else 0 }}"
+        data-unachievable="{{ 1 if a.unachievable else 0 }}"
+        onclick="openAchievement('{{ a.api_name|e }}')"
+        id="ach-card-{{ a.api_name|replace(' ', '_')|replace('/', '_')|replace('.', '_')|replace(':','_') }}">
+        <div class="ach-icon-wrap">
+          <img class="ach-icon {% if not a.achieved %}gray{% endif %}" src="{{ iconGray if not a.achieved else icon }}" alt="" loading="lazy" onerror="this.style.display='none'">
+          {% if a.unachievable %}<span class="ach-flag bad" title="Недостижимо">!</span>{% endif %}
+          {% if a.achieved %}<span class="ach-flag ok" title="Получено">✓</span>{% endif %}
+        </div>
+        <div class="ach-body">
+          <div class="ach-name">{{ a.display_name or a.api_name }}</div>
+          <div class="ach-desc">{{ 'Скрытое достижение (нажмите для деталей)' if isHidden else (desc or 'Нет описания') }}</div>
+          <div class="ach-badges">
+            {% if a.unachievable %}<span class="badge badge-red">Недостижимо</span>{% endif %}
+            {% if a.hidden %}<span class="badge badge-dim">Скрытое</span>{% endif %}
+            {% if hasGuide %}<span class="badge badge-green">Гайд</span>{% else %}<span class="badge badge-dim">Нет гайда</span>{% endif %}
+            {% if hasHacks %}<span class="badge badge-amber">Лайфхаки</span>{% endif %}
+            {% if a.achieved and a.unlock_time %}<span class="badge badge-dim">{{ a.unlock_time }}</span>{% endif %}
+          </div>
+        </div>
+      </button>
+    {% endfor %}
+  </div>
+</section>
+
+<!-- Achievement modal -->
+<div id="ach-modal" class="modal hidden" onclick="if(event.target===this) closeAchievement()">
+  <div class="modal-card">
+    <div class="modal-header">
+      <div class="modal-title-wrap">
+        <img id="m-icon" class="modal-icon" src="" alt="">
+        <div>
+          <div id="m-name" class="modal-title"></div>
+          <div id="m-status" class="modal-status muted"></div>
+        </div>
+      </div>
+      <button class="btn btn-ghost btn-small" onclick="closeAchievement()">Закрыть</button>
+    </div>
+
+    <div class="modal-body">
+      <div class="modal-section">
+        <div class="modal-section-title">Описание</div>
+        <div id="m-desc" class="m-desc"></div>
+        <button id="m-spoiler-btn" class="btn btn-ghost btn-small hidden" onclick="toggleSpoiler()">Показать спойлер</button>
+      </div>
+
+      <div class="modal-section">
+        <div class="modal-section-title-row">
+          <div class="modal-section-title">Гайд</div>
+          <div class="tabs">
+            <button class="tab active" id="tab-ru" onclick="switchGuideTab('ru')">RU</button>
+            <button class="tab" id="tab-en" onclick="switchGuideTab('en')">EN</button>
+          </div>
+        </div>
+        <div id="m-guide-ru" class="guide-box"></div>
+        <div id="m-guide-en" class="guide-box hidden"></div>
+        <div id="m-guide-source" class="muted small" style="margin-top:8px;"></div>
+        <div class="manual-edit">
+          <details>
+            <summary class="muted small">Редактировать гайд вручную</summary>
+            <div class="manual-edit-grid">
+              <label class="field"><span class="label">Гайд (RU)</span><textarea class="input textarea" id="edit-guide-ru" rows="4"></textarea></label>
+              <label class="field"><span class="label">Гайд (EN)</span><textarea class="input textarea" id="edit-guide-en" rows="4"></textarea></label>
+              <label class="field"><span class="label">Источник</span><input class="input" id="edit-guide-source" type="text" placeholder="Название/URL источника"></label>
+              <label class="field"><span class="label">URL источника</span><input class="input" id="edit-guide-url" type="text" placeholder="https://..."></label>
+              <button class="btn btn-primary btn-small" onclick="saveGuideManual()">Сохранить гайд</button>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div class="modal-section">
+        <div class="modal-section-title">Лайфхаки / как выполнить быстрее</div>
+        <div id="m-lifehacks" class="lifehacks"></div>
+        <details style="margin-top:10px;">
+          <summary class="muted small">Добавить лайфхак вручную</summary>
+          <div class="manual-edit-grid">
+            <label class="field"><span class="label">Текст лайфхака</span><textarea class="input textarea" id="new-hack-text" rows="3" placeholder="Что сделать, чтобы быстрее получить достижение..."></textarea></label>
+            <label class="field"><span class="label">Источник</span><input class="input" id="new-hack-source" type="text" placeholder="Reddit / Steam Guide / wiki / ..."></label>
+            <label class="field"><span class="label">URL</span><input class="input" id="new-hack-url" type="text" placeholder="https://..."></label>
+            <label class="filter check"><input type="checkbox" id="new-hack-risky"> <span>Может отключить получение достижения (читы/консоль/моды)</span></label>
+            <label class="filter check"><input type="checkbox" id="new-hack-outdated"> <span>Возможно неактуально (после патча)</span></label>
+            <button class="btn btn-primary btn-small" onclick="addLifehackManual()">Добавить лайфхак</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="modal-section">
+        <div class="modal-section-title-row">
+          <div class="modal-section-title">Чек-лист (для коллекционных достижений)</div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <button class="btn btn-ghost btn-small" onclick="addChecklistItem()">+ Пункт</button>
+            <button class="btn btn-ghost btn-small" onclick="saveChecklist()">Сохранить чек-лист</button>
+            <button class="btn btn-ghost btn-small" onclick="shareChecklist()">Поделиться</button>
+          </div>
+        </div>
+        <div id="m-checklist" class="checklist"></div>
+        <div id="m-share-link" class="muted small" style="margin-top:8px;"></div>
+      </div>
+
+      <div class="modal-section">
+        <div class="modal-section-title">Скриншоты</div>
+        <div id="m-screenshots" class="screenshots"></div>
+        <div class="upload-row">
+          <input type="file" id="screenshot-file" accept="image/png,image/jpeg,image/webp" class="input">
+          <button class="btn btn-ghost btn-small" onclick="uploadScreenshot()">Загрузить скриншот</button>
+        </div>
+        <div class="muted small">Можно загрузить свой скриншот (PNG/JPEG/WEBP, до 5 МБ). Скриншоты из гайдов подтягиваются автоматически, когда доступны.</div>
+      </div>
+
+      <div class="modal-section">
+        <div class="modal-section-title">Статус / недостижимость</div>
+        <div class="manual-edit-grid">
+          <label class="filter check"><input type="checkbox" id="m-unachievable"> <span>Пометить как недостижимое</span></label>
+          <label class="field"><span class="label">Причина (почему нельзя получить)</span><input class="input" id="m-unachievable-reason" type="text" placeholder="Напр.: серверы закрыты / убрано патчем / сезонное событие"></label>
+          <button class="btn btn-ghost btn-small" onclick="saveUnachievable()">Сохранить статус</button>
+        </div>
+        <div class="muted small" style="margin-top:8px;">Недостижимые достижения не учитываются в % прохождения (но общий факт получения отображается отдельно).</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  window.__GAME__ = {{ {'appid': game.appid, 'name': game.name} | tojson }};
+  window.__ACHIEVEMENTS__ = {{ achievements_json | default('[]') | safe }};
+  window.__BASE_URL__ = {{ base_url | tojson }};
+</script>
+{% include '_foot.html' %}

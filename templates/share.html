@@ -1,0 +1,64 @@
+﻿<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Чек-лист — {{ achievement.display_name }}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span class="brand-icon">🏆</span>
+      <span class="brand-text">Steam Achievements — Shared checklist</span>
+    </div>
+  </div>
+</header>
+<main class="page">
+  <section class="panel">
+    <div class="panel-header">
+      <div style="display:flex; gap:16px; align-items:flex-start;">
+        {% if achievement.icon_local or achievement.icon %}
+          <img src="{{ achievement.icon_local or achievement.icon }}" alt="" style="width:64px;height:64px;border-radius:8px;object-fit:cover;">
+        {% endif %}
+        <div>
+          <div class="muted small">{{ game.name }}</div>
+          <h1 style="margin:4px 0 6px 0; font-size:24px;">{{ achievement.display_name }}</h1>
+          <p class="muted" style="margin:0;">{{ achievement.description or '' }}</p>
+          <div class="muted small" style="margin-top:8px;">Публичная read-only ссылка на чек-лист. Изменения сохраняются только у владельца.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="checklist readonly">
+      {% if not checklist %}
+        <div class="empty-state small">Чек-лист пуст.</div>
+      {% endif %}
+      {% for item in checklist %}
+        <div class="checklist-item {% if item.done %}done{% endif %}">
+          <div class="checklist-check">{{ '✓' if item.done else loop.index }}</div>
+          <div class="checklist-main">
+            <div class="checklist-text">{{ item.text }}</div>
+            {% if item.location or item.coords or item.mapNote %}
+              <div class="checklist-meta muted small">
+                {% if item.location %}<span>📍 {{ item.location }}</span>{% endif %}
+                {% if item.coords %}<span>· координаты: {{ item.coords }}</span>{% endif %}
+                {% if item.mapNote %}<span>· {{ item.mapNote }}</span>{% endif %}
+              </div>
+            {% endif %}
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+
+    <div class="muted small" style="margin-top:16px;">
+      Прогресс: {{ checklist|selectattr('done')|list|length }} / {{ checklist|length }}
+    </div>
+  </section>
+</main>
+</body>
+</html>

@@ -1,0 +1,246 @@
+﻿{% set title = 'Дашборд — Steam Achievement Tracker' %}
+{% include '_head.html' %}
+
+<section class="page-header">
+  <div>
+    <h1>Дашборд</h1>
+    <p class="muted">Обзор библиотеки Steam с достижениями. Обновление — вручную, данные кэшируются в БД.</p>
+  </div>
+  <div class="page-header-actions">
+    <button id="btn-sync" class="btn btn-primary" onclick="startSync(false)">Обновить данные</button>
+    <button id="btn-sync-full" class="btn btn-ghost" onclick="startSync(true)" title="Переобновить и магазинные данные/HLTB (медленнее)">Полное обновление</button>
+  </div>
+</section>
+
+<div id="sync-panel" class="sync-panel hidden">
+  <div class="sync-row">
+    <div class="sync-title">Синхронизация</div>
+    <div id="sync-phase" class="muted">...</div>
+  </div>
+  <div class="progress-bar"><div id="sync-bar" class="progress-fill" style="width:0%"></div></div>
+  <div class="sync-meta">
+    <span id="sync-msg" class="muted">—</span>
+    <span id="sync-pct" class="muted">0%</span>
+  </div>
+</div>
+
+<section class="stats-grid">
+  <div class="stat-card">
+    <div class="stat-label">Игр с достижениями</div>
+    <div class="stat-value">{{ stats.total_games }}</div>
+    <div class="stat-sub muted">в библиотеке (без wishlist)</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Пройдено на 100%</div>
+    <div class="stat-value">{{ stats.completed_games }}</div>
+    <div class="stat-sub muted">{% if stats.total_games %}{{ '%.1f'|format((stats.completed_games / stats.total_games) * 100) }}{% else %}0.0{% endif %}% от игр с достижениями</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Средний % прохождения</div>
+    <div class="stat-value">{{ '%.1f'|format(stats.avg_completion) }}%</div>
+    <div class="stat-sub muted">по играм (без учёта недостижимых)</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Суммарный прогресс</div>
+    <div class="stat-value">{{ stats.total_unlocked }} / {{ stats.total_achievable }}</div>
+    <div class="stat-sub muted">{{ '%.2f'|format(stats.overall_pct) }}% достижений получено</div>
+  </div>
+  <div class="stat-card accent">
+    <div class="stat-label">Почти готово (1–2 осталось)</div>
+    <div class="stat-value">{{ stats.almost_ready }}</div>
+    <div class="stat-sub muted">быстрые победы</div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-header">
+    <div>
+      <h2>История прогресса</h2>
+      <p class="muted">Снапшот суммарного среднего % сохраняется при каждом обновлении данных.</p>
+    </div>
+  </div>
+  <div class="chart-wrap">
+    {% if snapshots and snapshots|length > 1 %}
+      <canvas id="historyChart" height="120"></canvas>
+    {% else %}
+      <div class="empty-state small">Пока мало данных для графика. Нажмите «Обновить данные» пару раз в разные дни — появится история.</div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-header">
+    <div>
+      <h2>Игры</h2>
+      <p class="muted">Показываются только игры с достижениями. Сортировка по умолчанию — по % прохождения.</p>
+    </div>
+    <div class="panel-meta muted">{{ games|length }} показано</div>
+  </div>
+
+  <form class="filters" method="get" action="/">
+    <label class="filter">
+      <span>Поиск</span>
+      <input class="input" type="text" name="q" value="{{ filters.q }}" placeholder="Название игры...">
+    </label>
+    <label class="filter">
+      <span>Категория</span>
+      <select class="input" name="category">
+        <option value="all" {% if filters.category=='all' %}selected{% endif %}>Все</option>
+        <option value="now_playing" {% if filters.category=='now_playing' %}selected{% endif %}>Прохожу сейчас ({{ categories.now_playing }})</option>
+        <option value="almost_ready" {% if filters.category=='almost_ready' %}selected{% endif %}>Почти готово ({{ categories.almost_ready }})</option>
+        <option value="in_progress" {% if filters.category=='in_progress' %}selected{% endif %}>Начатые ({{ categories.in_progress }})</option>
+        <option value="not_started" {% if filters.category=='not_started' %}selected{% endif %}>Не начинал ({{ categories.not_started }})</option>
+        <option value="completed" {% if filters.category=='completed' %}selected{% endif %}>Пройдено 100% ({{ categories.completed }})</option>
+        <option value="dlc" {% if filters.category=='dlc' %}selected{% endif %}>Есть DLC ({{ categories.dlc }})</option>
+        <option value="unachievable" {% if filters.category=='unachievable' %}selected{% endif %}>Есть недостижимые ({{ categories.unachievable }})</option>
+      </select>
+    </label>
+    <label class="filter">
+      <span>Жанр</span>
+      <select class="input" name="genre">
+        <option value="all">Все жанры</option>
+        {% for g in genres %}
+          <option value="{{ g }}" {% if filters.genre==g %}selected{% endif %}>{{ g }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="filter">
+      <span>Сортировка</span>
+      <select class="input" name="sort">
+        <option value="pct_desc" {% if filters.sort=='pct_desc' %}selected{% endif %}>% прохождения (убыв.)</option>
+        <option value="pct_asc" {% if filters.sort=='pct_asc' %}selected{% endif %}>% прохождения (возр.)</option>
+        <option value="remaining_asc" {% if filters.sort=='remaining_asc' %}selected{% endif %}>Осталось меньше всего</option>
+        <option value="hours_desc" {% if filters.sort=='hours_desc' %}selected{% endif %}>Часы в игре (убыв.)</option>
+        <option value="hours_asc" {% if filters.sort=='hours_asc' %}selected{% endif %}>Часы в игре (возр.)</option>
+        <option value="name" {% if filters.sort=='name' %}selected{% endif %}>Название</option>
+      </select>
+    </label>
+    <label class="filter check">
+      <input type="checkbox" name="hasDlc" value="1" {% if filters.hasDlc %}checked{% endif %}>
+      <span>Только с DLC</span>
+    </label>
+    <label class="filter check">
+      <input type="checkbox" name="hasUnachievable" value="1" {% if filters.hasUnachievable %}checked{% endif %}>
+      <span>Есть недостижимые</span>
+    </label>
+    <label class="filter check">
+      <input type="checkbox" name="nowPlaying" value="1" {% if filters.onlyNowPlaying %}checked{% endif %}>
+      <span>Прохожу сейчас</span>
+    </label>
+    <div class="filter actions">
+      <button type="submit" class="btn btn-primary btn-small">Применить</button>
+      <a class="btn btn-ghost btn-small" href="/">Сброс</a>
+    </div>
+  </form>
+
+  <div class="games-list">
+    {% if not games %}
+      <div class="empty-state">
+        <div class="empty-title">Нет игр по выбранным фильтрам</div>
+        <div class="muted">Попробуйте сбросить фильтры или нажмите «Обновить данные», если синхронизация ещё не выполнялась.</div>
+      </div>
+    {% endif %}
+    {% for g in games %}
+      {% set badge = 'Не начинал' %}
+      {% set badgeClass = 'badge-dim' %}
+      {% if g._completed %}
+        {% set badge = '100%' %}
+        {% set badgeClass = 'badge-green' %}
+      {% elif g.now_playing %}
+        {% set badge = 'Прохожу сейчас' %}
+        {% set badgeClass = 'badge-blue' %}
+      {% elif g._remaining > 0 and g._remaining <= 2 %}
+        {% set badge = 'Почти готово' %}
+        {% set badgeClass = 'badge-amber' %}
+      {% elif g._unlocked > 0 %}
+        {% set badge = 'В процессе' %}
+        {% set badgeClass = 'badge-gray' %}
+      {% endif %}
+      <a class="game-row" href="/game/{{ g.appid }}">
+        <div class="game-cover">
+          {% if g.header_image %}
+            <img src="{{ g.header_image }}" alt="{{ g.name }}" loading="lazy">
+          {% else %}
+            <div class="cover-placeholder">🎮</div>
+          {% endif %}
+        </div>
+        <div class="game-main">
+          <div class="game-title-row">
+            <div class="game-name">{{ g.name }}</div>
+            <div class="badges">
+              {% if g.now_playing %}<span class="badge badge-blue">Сейчас</span>{% endif %}
+              <span class="badge {{ badgeClass }}">{{ badge }}</span>
+              {% if g._dlc and g._dlc|length > 0 %}<span class="badge badge-purple">DLC {{ g._dlc|length }}</span>{% endif %}
+              {% if g.manual_completed %}<span class="badge badge-green">Отмечена пройденной</span>{% endif %}
+            </div>
+          </div>
+          <div class="game-meta muted">
+            <span>{{ '%.1f'|format(g._hours) }} ч</span>
+            <span>·</span>
+            <span>{{ g._unlocked }} / {{ g._total }} достижений</span>
+            {% if g._remaining > 0 and not g._completed %}<span>·</span><span>осталось {{ g._remaining }}</span>{% endif %}
+            {% if g.hltb_main_hours %}<span>·</span><span>HLTB: ~{{ g.hltb_main_hours }} ч</span>{% endif %}
+            {% if g._genres %}<span>·</span><span>{{ g._genres[:3]|join(', ') }}</span>{% endif %}
+          </div>
+          <div class="progress-bar small"><div class="progress-fill {% if g._completed %}green{% endif %}" style="width:{{ [100, g._pct]|min }}%"></div></div>
+        </div>
+        <div class="game-pct">
+          <div class="pct-num {% if g._completed %}green{% endif %}">{{ '%.1f'|format(g._pct) }}%</div>
+          <div class="pct-sub muted">прогресс</div>
+        </div>
+      </a>
+    {% endfor %}
+  </div>
+</section>
+
+{% if wishlist and wishlist|length %}
+<section class="panel">
+  <div class="panel-header">
+    <div>
+      <h2>Wishlist (с достижениями)</h2>
+      <p class="muted">Отдельный список желаемого. Не смешивается с библиотекой и не учитывается в статистике.</p>
+    </div>
+    <div class="panel-meta muted">{{ wishlist|length }} игр</div>
+  </div>
+  <div class="wishlist-grid">
+    {% for g in wishlist %}
+      <div class="wishlist-card">
+        <div class="wishlist-cover">
+          {% if g.header_image %}<img src="{{ g.header_image }}" alt="{{ g.name }}" loading="lazy">{% endif %}
+        </div>
+        <div class="wishlist-body">
+          <div class="wishlist-name">{{ g.name }}</div>
+          <div class="muted small">{{ g.total_achievements or 0 }} достижений</div>
+          <a class="btn btn-ghost btn-small" href="https://store.steampowered.com/app/{{ g.appid }}" target="_blank" rel="noopener">В Steam Store</a>
+        </div>
+      </div>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-header">
+    <div>
+      <h2>История 100% прохождений</h2>
+      <p class="muted">Фиксируется при обновлении данных, когда игра достигла 100% достижимых достижений.</p>
+    </div>
+  </div>
+  {% if completions and completions|length %}
+    <div class="completion-list">
+      {% for c in completions %}
+        <div class="completion-item">
+          <div class="completion-name"><a href="/game/{{ c.appid }}">{{ c.name }}</a></div>
+          <div class="muted">{{ c.completed_at }}</div>
+        </div>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="empty-state small">Пока нет зафиксированных 100% прохождений.</div>
+  {% endif %}
+</section>
+
+<script>
+  window.__SNAPSHOTS__ = {{ snapshots | tojson }};
+</script>
+{% include '_foot.html' %}
