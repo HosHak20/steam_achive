@@ -87,21 +87,29 @@ async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> list[di
     soup = BeautifulSoup(html, "lxml")
     guides: list[dict] = []
     seen: set[str] = set()
-    for item in soup.select(".workshopItem"):
-        a = item.select_one("a[href*='/sharedfiles/filedetails/']")
-        title_el = item.select_one(".workshopItemTitle")
-        if not a or not title_el:
+    # Steam переверстал карточки: старые .workshopItem — пустые скелеты.
+    # Реальные ссылки живут в якорях внутри div.workshopItemCollectionContainer,
+    # а текст карточки (заголовок + автор + описание) — внутри самого якоря.
+    for a in soup.select("a[href*='/sharedfiles/filedetails/']"):
+        href = (a.get("href") or "").strip()
+        if not href:
             continue
-        href = a.get("href") or ""
-        title = _clean(title_el.get_text(" ", strip=True))
-        if not href or not title:
+        if href.startswith("/"):
+            href = config.STEAM_COMMUNITY_BASE + href
+        if href in seen:
             continue
-        full = href if href.startswith("http") else config.STEAM_COMMUNITY_BASE + href
-        if full in seen:
+        seen.add(href)
+        card = a.find_parent(class_="workshopItemCollectionContainer") or a.parent
+        title_el = card.select_one(".workshopItemTitle") if card is not None else None
+        if title_el:
+            title = _clean(title_el.get_text(" ", strip=True))
+        else:
+            # fallback: заголовок = часть текста ссылки до " by <автор>"
+            title = _clean(a.get_text(" ", strip=True)).split(" by ")[0][:120]
+        if not title:
             continue
-        seen.add(full)
         is_official = bool(re.search(r"official", title, re.IGNORECASE))
-        guides.append({"title": title, "url": full, "is_official": is_official})
+        guides.append({"title": title, "url": href, "is_official": is_official})
     guides.sort(key=lambda g: (0 if g["is_official"] else 1))
     return guides[:5]
 
