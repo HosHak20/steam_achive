@@ -1,6 +1,8 @@
-﻿import json
+import json
 import base64
 import re
+import time
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request, Form
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
@@ -12,6 +14,7 @@ import config
 from db import init_db, get_conn
 from utils import now_iso, safe_json_loads, slug_token, sanitize_filename
 from services import steam as steam_svc
+from services import dlc as dlc_svc
 from services.sync import sync_user, get_sync_status, refresh_guides_for_game
 
 app = FastAPI(title="Steam Achievement Tracker")
@@ -46,7 +49,57 @@ def tpl(request: Request, name: str, status_code: int = 200, **ctx):
     ctx.setdefault("request", request)
     ctx.setdefault("current_user", get_current_user(request))
     ctx.setdefault("base_url", config.BASE_URL)
+    ctx.setdefault("guide_cache_days", config.GUIDE_CACHE_DAYS)
     return templates.TemplateResponse(request, name, ctx, status_code=status_code)
+
+
+def game_metrics(g: dict) -> dict:
+    """Progress metrics used by dashboard/game pages.
+
+    Unachievable achievements are excluded (achievable_total / unlocked_achievable)
+    while the raw numbers are kept so the UI can show the factual percentage.
+    """
+    total = int(g.get("achievable_total") or 0)
+    unlocked = int(g.get("unlocked_achievable") or 0)
+    raw_total = int(g.get("total_achievements") or 0)
+    raw_unlocked = int(g.get("unlocked_achievements") or 0)
+    remaining = max(0, total - unlocked)
+    pct = (unlocked / total * 100.0) if total > 0 else 0.0
+    raw_pct = (raw_unlocked / raw_total * 100.0) if raw_total > 0 else 0.0
+    completed = (total > 0 and unlocked >= total) or bool(g.get("manual_completed"))
+    return {
+        "total": total,
+        "unlocked": unlocked,
+        "remaining": remaining,
+        "pct": pct,
+        "completed": completed,
+        "raw_total": raw_total,
+        "raw_unlocked": raw_unlocked,
+        "raw_pct": raw_pct,
+    }
+
+
+def format_unlock_time(value) -> str:
+    try:
+        ts = int(value or 0)
+    except (TypeError, ValueError):
+        return ""
+    if ts <= 0:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def _float_or_none(value: str) -> float | None:
+    try:
+        if value is None or str(value).strip() == "":
+            return None
+        return float(str(value).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
 
 
 def recompute_game_totals(conn, user_id: int, appid: int):
@@ -105,6 +158,17 @@ async def login_post(request: Request, steam_id: str = Form(""), api_key: str = 
     except Exception as e:
         return tpl(request, "login.html", status_code=400, error=str(e), steam_id=steam_id_input, api_key_default="")
 
+    if not profile.get("is_public"):
+        return tpl(
+            request, "login.html", status_code=400,
+            error=(
+                "Профиль Steam закрыт. Откройте профиль и «Game details» в настройках "
+                "приватности Steam, иначе Steam API не отдаст библиотеку и достижения."
+            ),
+            steam_id=steam_id_input,
+            api_key_default="",
+        )
+
     conn = get_conn()
     try:
         existing = conn.execute("SELECT * FROM users WHERE steam_id = ?", (profile["steam_id"],)).fetchone()
@@ -150,6 +214,8 @@ def dashboard(
     hasDlc: str = "",
     hasUnachievable: str = "",
     nowPlaying: str = "",
+    hoursMin: str = "",
+    hoursMax: str = "",
 ):
     user = require_user(request)
     if not user:
@@ -170,16 +236,17 @@ def dashboard(
         unach_set = {int(r["appid"]) for r in unach_rows}
         snapshots = [dict(r) for r in conn.execute(
             """SELECT snapshot_date, avg_completion, completed_games, total_games, total_unlocked, total_achievable
-               FROM progress_snapshots WHERE user_id=? ORDER BY snapshot_date ASC LIMIT 365""",
+               FROM progress_snapshots WHERE user_id=? ORDER BY snapshot_date DESC LIMIT 365""",
             (user_id,),
         ).fetchall()]
+        snapshots.reverse()
         completions = [dict(r) for r in conn.execute(
             """
             SELECT gc.appid, gc.completed_at, g.name, g.header_image
             FROM game_completions gc
             JOIN games g ON g.user_id = gc.user_id AND g.appid = gc.appid AND g.is_wishlist = 0
             WHERE gc.user_id = ?
-            ORDER BY gc.completed_at DESC LIMIT 20
+            ORDER BY gc.completed_at DESC LIMIT 50
             """,
             (user_id,),
         ).fetchall()]
@@ -196,34 +263,36 @@ def dashboard(
     sum_pct = 0.0
     almost_ready_count = 0
     for g in games:
-        total = int(g.get("achievable_total") or g.get("total_achievements") or 0)
-        unlocked = int(g.get("unlocked_achievable") or g.get("unlocked_achievements") or 0)
-        pct = (unlocked / total * 100.0) if total > 0 else 0.0
-        sum_pct += pct
-        is_completed = (total > 0 and unlocked >= total) or bool(g.get("manual_completed"))
-        if is_completed:
+        m = game_metrics(g)
+        sum_pct += m["pct"]
+        if m["completed"]:
             completed_games += 1
-        remaining = max(0, total - unlocked)
-        if (not is_completed) and 0 < remaining <= 2:
+        if (not m["completed"]) and 0 < m["remaining"] <= 2:
             almost_ready_count += 1
-        total_unlocked += unlocked
-        total_achievable += total
+        total_unlocked += m["unlocked"]
+        total_achievable += m["total"]
     avg_completion = (sum_pct / total_games) if total_games > 0 else 0.0
     overall_pct = (total_unlocked / total_achievable * 100.0) if total_achievable > 0 else 0.0
 
-    categories = {"completed": 0, "in_progress": 0, "not_started": 0, "almost_ready": 0, "now_playing": 0, "dlc": 0, "unachievable": len(unach_set)}
+    categories = {
+        "completed": 0, "in_progress": 0, "not_started": 0, "almost_ready": 0,
+        "now_playing": 0, "dlc": 0, "unachievable": len(unach_set),
+    }
     for g in games:
-        total = int(g.get("achievable_total") or g.get("total_achievements") or 0)
-        unlocked = int(g.get("unlocked_achievable") or g.get("unlocked_achievements") or 0)
-        remaining = max(0, total - unlocked)
-        is_completed = (total > 0 and unlocked >= total) or bool(g.get("manual_completed"))
-        if is_completed: categories["completed"] += 1
-        if (not is_completed) and unlocked > 0: categories["in_progress"] += 1
-        if (not is_completed) and unlocked == 0: categories["not_started"] += 1
-        if (not is_completed) and 0 < remaining <= 2: categories["almost_ready"] += 1
-        if g.get("now_playing"): categories["now_playing"] += 1
+        m = game_metrics(g)
+        if m["completed"]:
+            categories["completed"] += 1
+        if (not m["completed"]) and m["unlocked"] > 0:
+            categories["in_progress"] += 1
+        if (not m["completed"]) and m["unlocked"] == 0:
+            categories["not_started"] += 1
+        if (not m["completed"]) and 0 < m["remaining"] <= 2:
+            categories["almost_ready"] += 1
+        if g.get("now_playing"):
+            categories["now_playing"] += 1
         dlc = safe_json_loads(g.get("dlc_json"), [])
-        if isinstance(dlc, list) and len(dlc) > 0: categories["dlc"] += 1
+        if isinstance(dlc, list) and len(dlc) > 0:
+            categories["dlc"] += 1
 
     genre_set = set()
     for g in games:
@@ -235,14 +304,13 @@ def dashboard(
     has_dlc_f = hasDlc == "1"
     has_unach_f = hasUnachievable == "1"
     now_playing_f = nowPlaying == "1"
+    hours_min_f = _float_or_none(hoursMin)
+    hours_max_f = _float_or_none(hoursMax)
 
     def game_matches(g):
         if ql and ql not in (g.get("name") or "").lower():
             return False
-        total = int(g.get("achievable_total") or g.get("total_achievements") or 0)
-        unlocked = int(g.get("unlocked_achievable") or g.get("unlocked_achievements") or 0)
-        remaining = max(0, total - unlocked)
-        is_completed = (total > 0 and unlocked >= total) or bool(g.get("manual_completed"))
+        m = game_metrics(g)
         if now_playing_f and not g.get("now_playing"):
             return False
         if has_dlc_f:
@@ -255,12 +323,23 @@ def dashboard(
             gs = safe_json_loads(g.get("genres_json"), [])
             if genre not in gs:
                 return False
-        if category == "completed": return is_completed
-        if category == "in_progress": return (not is_completed) and unlocked > 0
-        if category == "not_started": return (not is_completed) and unlocked == 0
-        if category == "almost_ready": return (not is_completed) and 0 < remaining <= 2
-        if category == "now_playing": return bool(g.get("now_playing"))
-        if category == "unachievable": return int(g["appid"]) in unach_set
+        hours = float(g.get("playtime_forever") or 0) / 60.0
+        if hours_min_f is not None and hours < hours_min_f:
+            return False
+        if hours_max_f is not None and hours > hours_max_f:
+            return False
+        if category == "completed":
+            return m["completed"]
+        if category == "in_progress":
+            return (not m["completed"]) and m["unlocked"] > 0
+        if category == "not_started":
+            return (not m["completed"]) and m["unlocked"] == 0
+        if category == "almost_ready":
+            return (not m["completed"]) and 0 < m["remaining"] <= 2
+        if category == "now_playing":
+            return bool(g.get("now_playing"))
+        if category == "unachievable":
+            return int(g["appid"]) in unach_set
         if category == "dlc":
             dlc = safe_json_loads(g.get("dlc_json"), [])
             return isinstance(dlc, list) and len(dlc) > 0
@@ -270,31 +349,30 @@ def dashboard(
 
     def sort_key(g):
         pin = 0 if g.get("now_playing") else 1
-        total = int(g.get("achievable_total") or g.get("total_achievements") or 0)
-        unlocked = int(g.get("unlocked_achievable") or g.get("unlocked_achievements") or 0)
-        pct = (unlocked / total * 100.0) if total > 0 else 0.0
-        remaining = max(0, total - unlocked)
+        m = game_metrics(g)
         name = (g.get("name") or "").lower()
         hours = int(g.get("playtime_forever") or 0)
-        if sort == "pct_asc": return (pin, pct, name)
-        if sort == "name": return (pin, name)
-        if sort == "hours_desc": return (pin, -hours, name)
-        if sort == "hours_asc": return (pin, hours, name)
-        if sort == "remaining_asc": return (pin, remaining, -pct, name)
-        return (pin, -pct, name)
+        if sort == "pct_asc":
+            return (pin, m["pct"], name)
+        if sort == "name":
+            return (pin, name)
+        if sort == "hours_desc":
+            return (pin, -hours, name)
+        if sort == "hours_asc":
+            return (pin, hours, name)
+        if sort == "remaining_asc":
+            return (pin, m["remaining"], -m["pct"], name)
+        return (pin, -m["pct"], name)
 
     filtered.sort(key=sort_key)
 
     for g in filtered:
-        total = int(g.get("achievable_total") or g.get("total_achievements") or 0)
-        unlocked = int(g.get("unlocked_achievable") or g.get("unlocked_achievements") or 0)
-        remaining = max(0, total - unlocked)
-        pct = (unlocked / total * 100.0) if total > 0 else 0.0
-        g["_total"] = total
-        g["_unlocked"] = unlocked
-        g["_remaining"] = remaining
-        g["_pct"] = pct
-        g["_completed"] = (total > 0 and unlocked >= total) or bool(g.get("manual_completed"))
+        m = game_metrics(g)
+        g["_total"] = m["total"]
+        g["_unlocked"] = m["unlocked"]
+        g["_remaining"] = m["remaining"]
+        g["_pct"] = m["pct"]
+        g["_completed"] = m["completed"]
         g["_dlc"] = safe_json_loads(g.get("dlc_json"), [])
         g["_genres"] = safe_json_loads(g.get("genres_json"), [])
         g["_hours"] = round(int(g.get("playtime_forever") or 0) / 60.0, 1)
@@ -317,7 +395,13 @@ def dashboard(
             "total_achievable": total_achievable,
             "almost_ready": almost_ready_count,
         },
-        filters={"q": q, "category": category, "genre": genre, "sort": sort, "hasDlc": has_dlc_f, "hasUnachievable": has_unach_f, "onlyNowPlaying": now_playing_f},
+        filters={
+            "q": q, "category": category, "genre": genre, "sort": sort,
+            "hasDlc": has_dlc_f, "hasUnachievable": has_unach_f,
+            "onlyNowPlaying": now_playing_f,
+            "hoursMin": "" if hours_min_f is None else hoursMin,
+            "hoursMax": "" if hours_max_f is None else hoursMax,
+        },
         genres=genres,
         snapshots=snapshots,
         completions=completions,
@@ -338,9 +422,30 @@ def game_page(request: Request, appid: int):
         if not game:
             return HTMLResponse("Game not found", status_code=404)
         game = dict(game)
+        if not int(game.get("has_achievements") or 0):
+            # Games without achievements are ignored everywhere.
+            return HTMLResponse("Game not found", status_code=404)
+
+        # Build DLC metadata on first view of an older DB / newly synced game.
+        dlc_rows_raw = conn.execute(
+            "SELECT * FROM game_dlc WHERE user_id=? AND appid=? ORDER BY name ASC",
+            (user_id, appid),
+        ).fetchall()
+        if not dlc_rows_raw and safe_json_loads(game.get("dlc_json"), []):
+            try:
+                dlc_svc.update_metadata(conn, user_id, appid)
+                conn.commit()
+                dlc_rows_raw = conn.execute(
+                    "SELECT * FROM game_dlc WHERE user_id=? AND appid=? ORDER BY name ASC",
+                    (user_id, appid),
+                ).fetchall()
+            except Exception:
+                dlc_rows_raw = []
+
         ach_rows = conn.execute(
             """
-            SELECT a.*, m.guide_ru, m.guide_en, m.guide_source, m.guide_url, m.lifehacks_json, m.guide_cached_at, m.checklist_json
+            SELECT a.*, m.guide_ru, m.guide_en, m.guide_source, m.guide_url, m.lifehacks_json,
+                   m.guide_cached_at, m.checklist_json, m.guide_screenshots_json
             FROM achievements a
             LEFT JOIN achievement_meta m ON m.user_id=a.user_id AND m.appid=a.appid AND m.api_name=a.api_name
             WHERE a.user_id=? AND a.appid=?
@@ -349,41 +454,54 @@ def game_page(request: Request, appid: int):
             (user_id, appid),
         ).fetchall()
         shots_rows = conn.execute("SELECT * FROM screenshots WHERE user_id=? AND appid=? ORDER BY id DESC", (user_id, appid)).fetchall()
-        owned_rows = conn.execute("SELECT appid FROM games WHERE user_id=? AND is_wishlist=0", (user_id,)).fetchall()
     finally:
         conn.close()
 
-    shots_by = {}
+    shots_by: dict[str, list[dict]] = {}
     for s in shots_rows:
         sd = dict(s)
         shots_by.setdefault(sd["api_name"], []).append(sd)
 
+    dlc_rows = []
+    dlc_by_api: dict[str, list[dict]] = {}
+    for r in dlc_rows_raw:
+        d = dict(r)
+        d["related"] = safe_json_loads(d.get("related_json"), [])
+        d["owned"] = None if d.get("owned") is None else int(d["owned"])
+        d["requires_check"] = bool(d.get("requires_check"))
+        d["placeholder"] = not d.get("name") or str(d.get("name")) == f"DLC {d['dlc_appid']}"
+        dlc_rows.append(d)
+        for api in d["related"]:
+            dlc_by_api.setdefault(str(api), []).append({
+                "appid": d["dlc_appid"],
+                "name": d["name"],
+                "requires_check": d["requires_check"],
+            })
+
     achievements = []
+    achievement_names = {}
     for r in ach_rows:
         a = dict(r)
         a["lifehacks"] = safe_json_loads(a.get("lifehacks_json"), [])
         a["checklist"] = safe_json_loads(a.get("checklist_json"), [])
+        a["guide_screenshots"] = safe_json_loads(a.get("guide_screenshots_json"), [])
         a["screenshots"] = shots_by.get(a["api_name"], [])
+        a["unlock_date"] = format_unlock_time(a.get("unlock_time"))
+        a["dlc_names"] = dlc_by_api.get(a["api_name"], [])
+        a["dlc_requires_check"] = any(d.get("requires_check") for d in a["dlc_names"])
         achievements.append(a)
+        achievement_names[a["api_name"]] = a.get("display_name") or a["api_name"]
+
+    for d in dlc_rows:
+        d["related_names"] = [achievement_names.get(api, api) for api in d["related"]]
+
+    dlc_owned = [d for d in dlc_rows if d["owned"] == 1]
+    dlc_not_owned = [d for d in dlc_rows if d["owned"] == 0]
+    dlc_unknown = [d for d in dlc_rows if d["owned"] is None]
+    dlc_placeholders = sum(1 for d in dlc_rows if d["placeholder"])
 
     genres = safe_json_loads(game.get("genres_json"), [])
-    dlc_ids = safe_json_loads(game.get("dlc_json"), [])
-    owned_set = {int(r["appid"]) for r in owned_rows}
-    dlc_info = []
-    for d in dlc_ids:
-        try:
-            did = int(d)
-        except Exception:
-            continue
-        dlc_info.append({"appid": did, "owned": did in owned_set, "name": f"DLC {did}"})
-
-    total = int(game.get("achievable_total") or game.get("total_achievements") or 0)
-    unlocked = int(game.get("unlocked_achievable") or game.get("unlocked_achievements") or 0)
-    remaining = max(0, total - unlocked)
-    pct = (unlocked / total * 100.0) if total > 0 else 0.0
-    total_raw = int(game.get("total_achievements") or 0)
-    unlocked_raw = int(game.get("unlocked_achievements") or 0)
-    raw_pct = (unlocked_raw / total_raw * 100.0) if total_raw > 0 else 0.0
+    m = game_metrics(game)
 
     achievements_json = json.dumps([
         {
@@ -395,17 +513,21 @@ def game_page(request: Request, appid: int):
             "icon_gray": a.get("icon_gray_local") or a.get("icon_gray") or a.get("icon_local") or a.get("icon") or "",
             "achieved": bool(a.get("achieved")),
             "unlock_time": a.get("unlock_time"),
+            "unlock_date": a.get("unlock_date") or "",
             "unachievable": bool(a.get("unachievable")),
             "unachievable_reason": a.get("unachievable_reason") or "",
             "guide_ru": a.get("guide_ru") or "",
             "guide_en": a.get("guide_en") or "",
             "guide_source": a.get("guide_source") or "",
             "guide_url": a.get("guide_url") or "",
+            "guide_screenshots": a.get("guide_screenshots") or [],
             "lifehacks": a.get("lifehacks") or [],
             "checklist": a.get("checklist") or [],
+            "dlc_names": a.get("dlc_names") or [],
+            "dlc_requires_check": bool(a.get("dlc_requires_check")),
             "screenshots": [{"file_path": s.get("file_path")} for s in (a.get("screenshots") or [])],
         } for a in achievements
-    ], ensure_ascii=False)
+    ], ensure_ascii=False).replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
     return tpl(
         request,
@@ -414,9 +536,19 @@ def game_page(request: Request, appid: int):
         achievements=achievements,
         achievements_json=achievements_json,
         genres=genres,
-        dlc_info=dlc_info,
-        stats={"total": total, "unlocked": unlocked, "remaining": remaining, "pct": pct, "rawPct": raw_pct, "totalRaw": total_raw, "unlockedRaw": unlocked_raw},
+        dlc_rows=dlc_rows,
+        dlc_owned=dlc_owned,
+        dlc_not_owned=dlc_not_owned,
+        dlc_unknown=dlc_unknown,
+        dlc_placeholders=dlc_placeholders,
+        stats={
+            "total": m["total"], "unlocked": m["unlocked"], "remaining": m["remaining"],
+            "pct": m["pct"], "rawPct": m["raw_pct"], "totalRaw": m["raw_total"],
+            "unlockedRaw": m["raw_unlocked"],
+        },
     )
+
+
 # -------------------- API / actions --------------------
 
 @app.post("/api/sync")
@@ -486,7 +618,32 @@ async def game_refresh_guides(request: Request, appid: int):
     if not user:
         return JSONResponse({"error": "Not authenticated"}, status_code=401)
     try:
-        result = await refresh_guides_for_game(user["id"], appid, force=False)
+        # Manual per-game refresh is explicit user action, so bypass the cache
+        # interval; automatic sync still honours GUIDE_CACHE_DAYS.
+        result = await refresh_guides_for_game(user["id"], appid, force=True)
+        return JSONResponse({"ok": True, **result})
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.post("/game/{appid}/refresh-dlc")
+async def game_refresh_dlc(request: Request, appid: int):
+    """Fetch missing DLC names from the Store API (cached, rate-limited)."""
+    user = require_user(request)
+    if not user:
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    conn = get_conn()
+    try:
+        game = conn.execute(
+            "SELECT appid FROM games WHERE user_id=? AND appid=? AND is_wishlist=0",
+            (user["id"], appid),
+        ).fetchone()
+        if not game:
+            return JSONResponse({"error": "Not found"}, status_code=404)
+    finally:
+        conn.close()
+    try:
+        result = await dlc_svc.refresh_names(user["id"], appid)
         return JSONResponse({"ok": True, **result})
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
@@ -523,6 +680,7 @@ async def api_achievement_meta(request: Request):
                     next_lifehacks = json.dumps(lifehacks, ensure_ascii=False)
                 else:
                     next_lifehacks = json.dumps(safe_json_loads(str(lifehacks), safe_json_loads(ex.get("lifehacks_json"), [])), ensure_ascii=False)
+            touch_guide = any(v is not None for v in [guide_ru, guide_en, guide_source, guide_url])
             conn.execute(
                 """
                 UPDATE achievement_meta SET
@@ -531,6 +689,7 @@ async def api_achievement_meta(request: Request):
                     guide_source = COALESCE(?, guide_source),
                     guide_url = COALESCE(?, guide_url),
                     lifehacks_json = COALESCE(?, lifehacks_json),
+                    guide_manual = CASE WHEN ? THEN 1 ELSE guide_manual END,
                     updated_at = ?
                 WHERE user_id=? AND appid=? AND api_name=?
                 """,
@@ -540,6 +699,7 @@ async def api_achievement_meta(request: Request):
                     str(guide_source) if guide_source is not None else None,
                     str(guide_url) if guide_url is not None else None,
                     next_lifehacks,
+                    1 if touch_guide else 0,
                     now_iso(), user["id"], appid, api_name,
                 ),
             )
@@ -707,6 +867,7 @@ async def api_lifehack_add(request: Request):
             "date": now_iso()[:10],
             "risky": bool(body.get("risky")),
             "outdated": bool(body.get("outdated")),
+            "manual": True,
         })
         conn.execute("UPDATE achievement_meta SET lifehacks_json=?, updated_at=? WHERE user_id=? AND appid=? AND api_name=?",
                      (json.dumps(items[-50:], ensure_ascii=False), now_iso(), user["id"], appid, api_name))
@@ -716,13 +877,30 @@ async def api_lifehack_add(request: Request):
         conn.close()
 
 
+@app.post("/game/{appid}/screenshot")
+async def api_upload_screenshot_body(request: Request, appid: int):
+    """Upload a screenshot; api_name comes from the JSON body (supports slashes)."""
+    user = require_user(request)
+    if not user:
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    body = await request.json()
+    api_name = str(body.get("apiName") or "")
+    if not api_name:
+        return JSONResponse({"error": "apiName required"}, status_code=400)
+    return await _save_screenshot(user, appid, api_name, body.get("dataUrl"))
+
+
 @app.post("/game/{appid}/achievement/{api_name:path}/screenshot")
 async def api_upload_screenshot(request: Request, appid: int, api_name: str):
     user = require_user(request)
     if not user:
         return JSONResponse({"error": "Not authenticated"}, status_code=401)
     body = await request.json()
-    data_url = str(body.get("dataUrl") or "")
+    return await _save_screenshot(user, appid, api_name, body.get("dataUrl"))
+
+
+async def _save_screenshot(user: dict, appid: int, api_name: str, data_url: str):
+    data_url = str(data_url or "")
     m = re.match(r"^data:image/(png|jpeg|jpg|webp);base64,(.+)$", data_url, re.DOTALL)
     if not m:
         return JSONResponse({"error": "Invalid image data. Use PNG/JPEG/WEBP."}, status_code=400)
@@ -735,14 +913,16 @@ async def api_upload_screenshot(request: Request, appid: int, api_name: str):
         return JSONResponse({"error": "Image too large (max 5MB)."}, status_code=400)
     folder = config.SCREENSHOTS_DIR / str(user["id"]) / str(appid)
     folder.mkdir(parents=True, exist_ok=True)
-    fname = f"{int(__import__('time').time()*1000)}_{sanitize_filename(api_name)[:40]}_{slug_token(4)}.{ext}"
+    fname = f"{int(time.time()*1000)}_{sanitize_filename(api_name)[:40]}_{slug_token(4)}.{ext}"
     dest = folder / fname
     dest.write_bytes(raw)
     rel = f"/storage/screenshots/{user['id']}/{appid}/{fname}"
     conn = get_conn()
     try:
-        conn.execute("INSERT INTO screenshots (user_id, appid, api_name, file_path, original_name) VALUES (?, ?, ?, ?, ?)",
-                     (user["id"], appid, api_name, rel, fname))
+        conn.execute(
+            "INSERT INTO screenshots (user_id, appid, api_name, file_path, original_name) VALUES (?, ?, ?, ?, ?)",
+            (user["id"], appid, api_name, rel, fname),
+        )
         conn.commit()
     finally:
         conn.close()

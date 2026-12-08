@@ -1,54 +1,92 @@
-﻿import re
+"""Guide / lifehack aggregation.
+
+Priority:
+  1. Steam Community guides (official-tagged first)
+  2. SteamHunters
+  3. TrueSteamAchievements
+If nothing is found the UI clearly says "нет гайда" and the user can fill the
+text manually (it is persisted in SQLite).
+"""
+from __future__ import annotations
+
+import re
 from datetime import datetime, timezone
+from urllib.parse import quote_plus
+
 from bs4 import BeautifulSoup
 import httpx
+
 import config
+
+_HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SteamAchievementTracker/1.0",
+    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
+}
+
 
 def _clean(s: str | None) -> str:
     return re.sub(r"\s+", " ", (s or "")).strip()
 
-async def _fetch_text(client: httpx.AsyncClient, url: str) -> str:
-    r = await client.get(url, headers={
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SteamAchievementTracker/1.0",
-        "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
-    }, timeout=20.0, follow_redirects=True)
-    r.raise_for_status()
-    return r.text
+
+async def _fetch_text(client: httpx.AsyncClient, url: str) -> str | None:
+    try:
+        r = await client.get(url, headers=_HTTP_HEADERS, timeout=20.0, follow_redirects=True)
+        if r.status_code != 200:
+            return None
+        return r.text
+    except Exception:
+        return None
+
 
 def _extract_lifehacks(text: str, source: str, url: str) -> list[dict]:
-    hacks = []
-    seen = set()
-    # Simple heuristic: sentences containing speed/farm/trick/console/mod keywords
-    for m in re.finditer(r"(?P<s>[^.!?\n]{0,60}(?:quick|fast|easy|easiest|farm|trick|skip|exploit|console command|cheat|idling|boost|save scum|быстро|фарм|легко|трюк|консол)[^.!?\n]{0,180}[.!?])", text or "", re.IGNORECASE):
+    hacks: list[dict] = []
+    seen: set[str] = set()
+    pattern = (
+        r"(?P<s>[^.!?\n]{0,60}(?:quick|fast|easy|easiest|farm|trick|skip|exploit|"
+        r"console command|cheat|idling|boost|save scum|glitch|clicker|autoclicker|"
+        r"быстро|фарм|легко|трюк|консол)[^.!?\n]{0,180}[.!?])"
+    )
+    for m in re.finditer(pattern, text or "", re.IGNORECASE):
         line = _clean(m.group("s"))
-        if len(line) < 30 or len(line) > 280:
+        if len(line) < 30 or len(line) > 320:
             continue
         key = line.lower()
         if key in seen:
             continue
         seen.add(key)
-        risky = bool(re.search(r"console|cheat|trainer|\bmod\b|sv_|developer console|noclip|чит|консол", line, re.IGNORECASE))
+        risky = bool(re.search(
+            r"console|cheat|trainer|\bmod\b|sv_|developer console|noclip|чит|консол",
+            line, re.IGNORECASE,
+        ))
+        outdated = bool(re.search(
+            r"patched|no longer works|doesn't work|removed|устарел|больше не работает|после патча",
+            line, re.IGNORECASE,
+        ))
         hacks.append({
             "text": line,
             "source": source or "web",
             "url": url or "",
             "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             "risky": risky,
-            "outdated": False,
+            "outdated": outdated,
         })
         if len(hacks) >= 6:
             break
     return hacks
 
+
 async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> list[dict]:
-    url = f"{config.STEAM_COMMUNITY_BASE}/app/{appid}/guides/?browsefilter=toprated&requiredtags%5B%5D=Achievements"
-    try:
-        html = await _fetch_text(client, url)
-    except Exception:
+    url = (
+        f"{config.STEAM_COMMUNITY_BASE}/app/{appid}/guides/"
+        "?browsefilter=toprated&requiredtags%5B%5D=Achievements"
+    )
+    html = await _fetch_text(client, url)
+    if not html:
         return []
     soup = BeautifulSoup(html, "lxml")
-    guides = []
+    guides: list[dict] = []
+    seen: set[str] = set()
     for item in soup.select(".workshopItem"):
         a = item.select_one("a[href*='/sharedfiles/filedetails/']")
         title_el = item.select_one(".workshopItemTitle")
@@ -59,20 +97,29 @@ async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> list[di
         if not href or not title:
             continue
         full = href if href.startswith("http") else config.STEAM_COMMUNITY_BASE + href
+        if full in seen:
+            continue
+        seen.add(full)
         is_official = bool(re.search(r"official", title, re.IGNORECASE))
         guides.append({"title": title, "url": full, "is_official": is_official})
     guides.sort(key=lambda g: (0 if g["is_official"] else 1))
     return guides[:5]
 
+
 async def _fetch_steam_guide_detail(client: httpx.AsyncClient, url: str) -> dict | None:
-    try:
-        html = await _fetch_text(client, url)
-    except Exception:
+    html = await _fetch_text(client, url)
+    if not html:
         return None
     soup = BeautifulSoup(html, "lxml")
-    title = _clean((soup.select_one(".workshopItemTitle") or soup.select_one("title")).get_text(" ", strip=True) if (soup.select_one(".workshopItemTitle") or soup.select_one("title")) else "")
-    parts = []
-    for el in soup.select(".guide.subSections .subSection.desc, .subSection.detailBox .subSectionDesc, .guide .subSectionDesc"):
+    title_el = soup.select_one(".workshopItemTitle") or soup.select_one("title")
+    title = _clean(title_el.get_text(" ", strip=True) if title_el else "")
+
+    parts: list[str] = []
+    for el in soup.select(
+        ".guide.subSections .subSection.desc, "
+        ".subSection.detailBox .subSectionDesc, "
+        ".guide .subSectionDesc"
+    ):
         t = _clean(el.get_text(" ", strip=True))
         if t:
             parts.append(t)
@@ -80,95 +127,207 @@ async def _fetch_steam_guide_detail(client: httpx.AsyncClient, url: str) -> dict
     if not body:
         desc = soup.select_one(".workshopItemDescription")
         body = _clean(desc.get_text(" ", strip=True) if desc else "")
-    screenshots = []
+
+    screenshots: list[str] = []
+    seen: set[str] = set()
     for img in soup.select("img"):
         src = (img.get("src") or "").strip()
         if "steamuserimages" in src or "images.steamusercontent" in src:
             if src.startswith("//"):
                 src = "https:" + src
             if src.startswith("http"):
-                screenshots.append(src.split("?")[0])
-    # dedupe
-    seen = set(); uniq = []
-    for s in screenshots:
-        if s in seen: continue
-        seen.add(s); uniq.append(s)
-    return {"title": title, "body": body[:8000], "screenshots": uniq[:10], "url": url}
+                clean = src.split("?")[0]
+                if clean not in seen:
+                    seen.add(clean)
+                    screenshots.append(clean)
+
+    return {"title": title, "body": body[:12000], "screenshots": screenshots[:10], "url": url}
+
 
 def _pick_relevant_section(body: str, achievement_name: str) -> str:
     if not body:
         return ""
     name = (achievement_name or "").strip()
     if not name:
-        return body[:1200]
+        return body[:1500]
     low = body.lower()
     needle = name.lower()
     idx = low.find(needle)
     if idx == -1:
-        return body[:1200]
-    start = max(0, idx - 200)
-    end = min(len(body), idx + 1400)
+        return body[:1500]
+    start = max(0, idx - 250)
+    end = min(len(body), idx + 1800)
     return body[start:end].strip()
 
-async def find_guide_for_achievement(client: httpx.AsyncClient, *, appid: int, game_name: str, achievement_name: str, achievement_description: str) -> dict:
+
+async def _search_steamhunters(
+    client: httpx.AsyncClient, appid: int, achievement_name: str
+) -> dict | None:
+    url = f"https://steamhunters.com/apps/{appid}/achievements"
+    html = await _fetch_text(client, url)
+    if not html:
+        return None
+    soup = BeautifulSoup(html, "lxml")
+    needle = (achievement_name or "").lower()
+    if not needle:
+        return None
+    found = ""
+    for el in soup.find_all(["div", "li", "section", "article", "p", "span"]):
+        txt = _clean(el.get_text(" ", strip=True))
+        if not txt or len(txt) > 2500:
+            continue
+        if needle in txt.lower():
+            if not found or len(txt) < len(found):
+                found = txt
+    if not found:
+        return None
+    return {"body": found[:1800], "url": url, "source": "SteamHunters", "screenshots": []}
+
+
+async def _search_truesteamachievements(
+    client: httpx.AsyncClient, game_name: str, achievement_name: str
+) -> dict | None:
+    if not game_name:
+        return None
+    try:
+        search_url = (
+            "https://truesteamachievements.com/searchresults.aspx?search="
+            + quote_plus(game_name)
+        )
+        html = await _fetch_text(client, search_url)
+        if not html:
+            return None
+        soup = BeautifulSoup(html, "lxml")
+        game_url = ""
+        for a in soup.select("a[href*='/game/']"):
+            href = a.get("href") or ""
+            if "/achievement" in href or "/forum" in href:
+                continue
+            if href.startswith("/"):
+                href = "https://truesteamachievements.com" + href
+            if href.startswith("https://truesteamachievements.com/game/"):
+                game_url = href.rstrip("/")
+                break
+        if not game_url:
+            return None
+
+        ach_url = game_url + "/achievements"
+        html = await _fetch_text(client, ach_url)
+        if not html:
+            return None
+        soup = BeautifulSoup(html, "lxml")
+        needle = (achievement_name or "").lower()
+        found = ""
+        for el in soup.find_all(["div", "li", "tr", "p", "span"]):
+            txt = _clean(el.get_text(" ", strip=True))
+            if not txt or len(txt) > 2500:
+                continue
+            if needle and needle in txt.lower():
+                if not found or len(txt) < len(found):
+                    found = txt
+        if not found:
+            return None
+        return {"body": found[:1800], "url": ach_url, "source": "TrueSteamAchievements", "screenshots": []}
+    except Exception:
+        return None
+
+
+async def find_guide_for_achievement(
+    client: httpx.AsyncClient,
+    *,
+    appid: int,
+    game_name: str,
+    achievement_name: str,
+    achievement_description: str,
+    cache: dict | None = None,
+) -> dict:
+    """Find a guide + lifehacks for one achievement.
+
+    ``cache`` can be reused for all achievements of one game to avoid fetching
+    the same guide pages over and over during a sync.
+    """
     result = {
         "guide_ru": "",
         "guide_en": "",
         "source": "",
         "url": "",
         "lifehacks": [],
+        "screenshots": [],
     }
+    cache = cache if cache is not None else {}
+
     try:
-        guides = await _search_steam_guides(client, appid)
+        if "_steam_guides" not in cache:
+            cache["_steam_guides"] = await _search_steam_guides(client, appid)
+        guides = cache.get("_steam_guides") or []
+
+        details = cache.setdefault("_steam_details", {})
+        best = None          # (score, detail, section)
+        fallback = None      # (detail, section) for guides that don't mention the name
+
         for g in guides:
-            detail = await _fetch_steam_guide_detail(client, g["url"])
+            url = g["url"]
+            if url not in details:
+                details[url] = await _fetch_steam_guide_detail(client, url)
+            detail = details.get(url)
             if not detail or not detail.get("body"):
                 continue
             section = _pick_relevant_section(detail["body"], achievement_name)
-            mentions = achievement_name.lower() in section.lower() if achievement_name else False
-            if mentions or not result["guide_en"]:
-                text = section if mentions else detail["body"][:1200]
-                result["guide_en"] = (text or "")[:4000]
-                result["source"] = "Steam Community Guide (official-marked)" if g.get("is_official") else "Steam Community Guide"
-                result["url"] = g["url"]
-                result["lifehacks"].extend(_extract_lifehacks(detail["body"], result["source"], g["url"]))
-                if mentions:
-                    break
+            mentions = bool(achievement_name) and achievement_name.lower() in section.lower()
+            if mentions:
+                score = (2 if g.get("is_official") else 1, len(section))
+                if best is None or score > best[0]:
+                    best = (score, detail, section, g)
+            elif fallback is None:
+                fallback = (detail, section)
 
-        # Fallback: SteamHunters page (best-effort, structure may vary)
-        if not result["guide_en"]:
-            try:
-                url = f"https://steamhunters.com/apps/{appid}/achievements"
-                html = await _fetch_text(client, url)
-                soup = BeautifulSoup(html, "lxml")
-                found = ""
-                needle = (achievement_name or "").lower()
-                for el in soup.find_all(["div", "li", "section", "article", "p", "span"]):
-                    txt = _clean(el.get_text(" ", strip=True))
-                    if not txt or len(txt) > 2000:
-                        continue
-                    if needle and needle in txt.lower():
-                        if not found or len(txt) < len(found):
-                            found = txt
-                if found:
-                    result["guide_en"] = found[:1500]
-                    result["source"] = "SteamHunters"
-                    result["url"] = url
-                    result["lifehacks"].extend(_extract_lifehacks(found, "SteamHunters", url))
-            except Exception:
-                pass
+        chosen = None
+        if best is not None:
+            _, detail, section, g = best
+            chosen = {
+                "body": section,
+                "url": g["url"],
+                "source": "Steam Community Guide (official)" if g.get("is_official") else "Steam Community Guide",
+                "screenshots": detail.get("screenshots") or [],
+            }
+        elif fallback is not None:
+            detail, section = fallback
+            chosen = {
+                "body": section,
+                "url": detail["url"],
+                "source": "Steam Community Guide",
+                "screenshots": detail.get("screenshots") or [],
+            }
 
-        # If Cyrillic detected, mirror to RU
-        if result["guide_en"] and re.search(r"[А-Яа-яЁё]", result["guide_en"]) and not result["guide_ru"]:
-            result["guide_ru"] = result["guide_en"]
+        # External fallbacks only when Steam guides gave us nothing useful.
+        if chosen is None:
+            chosen = await _search_steamhunters(client, appid, achievement_name)
+        if chosen is None:
+            chosen = await _search_truesteamachievements(client, game_name, achievement_name)
 
-        # Dedupe lifehacks
-        seen = set(); uniq = []
+        if chosen:
+            body = (chosen.get("body") or "").strip()
+            if body:
+                result["guide_en"] = body[:4000]
+                result["source"] = chosen.get("source") or ""
+                result["url"] = chosen.get("url") or ""
+                result["screenshots"] = list(chosen.get("screenshots") or [])[:8]
+                result["lifehacks"].extend(
+                    _extract_lifehacks(body, result["source"], result["url"])
+                )
+                # If the source is already Russian, mirror it to the RU tab.
+                if re.search(r"[А-Яа-яЁё]", body):
+                    result["guide_ru"] = body[:4000]
+
+        # Dedupe lifehacks.
+        seen: set[str] = set()
+        uniq: list[dict] = []
         for h in result["lifehacks"]:
-            k = (h.get("text") or "").lower().strip()
-            if not k or k in seen:
+            key = (h.get("text") or "").lower().strip()
+            if not key or key in seen:
                 continue
-            seen.add(k); uniq.append(h)
+            seen.add(key)
+            uniq.append(h)
         result["lifehacks"] = uniq[:8]
         return result
     except Exception:

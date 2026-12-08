@@ -1,31 +1,52 @@
-﻿import os
+import os
 from pathlib import Path
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
+
+def _env_path(name: str, default: Path) -> Path:
+    """Read a directory from env. Relative paths are resolved against BASE_DIR."""
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = BASE_DIR / p
+    return p
+
+
 PORT = int(os.getenv("PORT", "3000"))
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
 BASE_URL = os.getenv("BASE_URL", f"http://localhost:{PORT}").rstrip("/")
 STEAM_API_KEY_DEFAULT = os.getenv("STEAM_API_KEY", "")
 
+# Cache TTLs (days)
 GUIDE_CACHE_DAYS = int(os.getenv("GUIDE_CACHE_DAYS", "7"))
 STORE_CACHE_DAYS = int(os.getenv("STORE_CACHE_DAYS", "3"))
+HLTB_CACHE_DAYS = int(os.getenv("HLTB_CACHE_DAYS", "30"))
+
+# How many games get their guides refreshed during one full/library sync.
+# Guide scraping is slow and hits third-party sites, so we spread it over runs.
+GUIDE_SYNC_MAX_GAMES = int(os.getenv("GUIDE_SYNC_MAX_GAMES", "3"))
+# Safety cap for achievements processed per game when refreshing guides.
+GUIDE_MAX_ACHIEVEMENTS_PER_GAME = int(os.getenv("GUIDE_MAX_ACHIEVEMENTS_PER_GAME", "80"))
 
 STEAM_API_BASE = "https://api.steampowered.com"
 STEAM_STORE_BASE = "https://store.steampowered.com"
 STEAM_COMMUNITY_BASE = "https://steamcommunity.com"
 
 # Pacing to respect Steam/Store rate limits
-STEAM_API_DELAY = 0.35  # seconds between Steam Web API calls
-STORE_API_DELAY = 0.5   # seconds between Store API calls
+STEAM_API_DELAY = float(os.getenv("STEAM_API_DELAY", "0.35"))  # seconds between Steam Web API calls
+STORE_API_DELAY = float(os.getenv("STORE_API_DELAY", "0.5"))   # seconds between Store API calls
 
-DATA_DIR = BASE_DIR / "data"
-STORAGE_DIR = BASE_DIR / "storage"
+DATA_DIR = _env_path("DATA_DIR", BASE_DIR / "data")
+STORAGE_DIR = _env_path("STORAGE_DIR", BASE_DIR / "storage")
 ICONS_DIR = STORAGE_DIR / "icons"
 SCREENSHOTS_DIR = STORAGE_DIR / "screenshots"
-DB_PATH = DATA_DIR / "tracker.db"
+GUIDE_SHOTS_DIR = STORAGE_DIR / "guide_shots"
+DB_PATH = _env_path("DB_PATH", DATA_DIR / "tracker.db")
 
-for p in (DATA_DIR, STORAGE_DIR, ICONS_DIR, SCREENSHOTS_DIR):
+for p in (DATA_DIR, STORAGE_DIR, ICONS_DIR, SCREENSHOTS_DIR, GUIDE_SHOTS_DIR, DB_PATH.parent):
     p.mkdir(parents=True, exist_ok=True)

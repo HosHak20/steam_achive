@@ -1,4 +1,4 @@
-﻿{% set title = 'Дашборд — Steam Achievement Tracker' %}
+{% set title = 'Дашборд — Steam Achievement Tracker' %}
 {% include '_head.html' %}
 
 <section class="page-header">
@@ -56,7 +56,7 @@
   <div class="panel-header">
     <div>
       <h2>История прогресса</h2>
-      <p class="muted">Снапшот суммарного среднего % сохраняется при каждом обновлении данных.</p>
+      <p class="muted">Снапшот суммарного % достижений сохраняется при каждом обновлении данных.</p>
     </div>
   </div>
   <div class="chart-wrap">
@@ -103,6 +103,13 @@
           <option value="{{ g }}" {% if filters.genre==g %}selected{% endif %}>{{ g }}</option>
         {% endfor %}
       </select>
+    </label>
+    <label class="filter">
+      <span>Часы в игре</span>
+      <div class="range-row">
+        <input class="input" type="number" min="0" step="0.5" name="hoursMin" value="{{ filters.hoursMin }}" placeholder="от">
+        <input class="input" type="number" min="0" step="0.5" name="hoursMax" value="{{ filters.hoursMax }}" placeholder="до">
+      </div>
     </label>
     <label class="filter">
       <span>Сортировка</span>
@@ -211,6 +218,7 @@
         <div class="wishlist-body">
           <div class="wishlist-name">{{ g.name }}</div>
           <div class="muted small">{{ g.total_achievements or 0 }} достижений</div>
+          {% if g._genres %}<div class="muted small">{{ g._genres[:3]|join(', ') }}</div>{% endif %}
           <a class="btn btn-ghost btn-small" href="https://store.steampowered.com/app/{{ g.appid }}" target="_blank" rel="noopener">В Steam Store</a>
         </div>
       </div>

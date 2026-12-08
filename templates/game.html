@@ -1,4 +1,4 @@
-﻿{% set title = game.name ~ ' — Steam Achievement Tracker' %}
+{% set title = game.name ~ ' — Steam Achievement Tracker' %}
 {% include '_head.html' %}
 
 <div class="breadcrumbs"><a href="/">← К дашборду</a></div>
@@ -64,42 +64,86 @@
   </div>
 </section>
 
-{% if dlc_info and dlc_info|length %}
+{% if dlc_rows and dlc_rows|length %}
 <section class="panel">
   <div class="panel-header">
     <div>
       <h2>DLC / достижения DLC</h2>
-      <p class="muted">Список DLC из Store API. Владение определяется по вашей библиотеке. Привязка конкретного достижения к DLC через API неоднозначна — при сомнении пометьте достижение вручную (статус/причина/заметка в гайде) как «требует проверки».</p>
+      <p class="muted">
+        DLC из Steam Store. Привязка достижений к DLC эвристическая (Steam API не отдаёт её напрямую),
+        поэтому сомнительные случаи помечены «требует проверки».
+      </p>
     </div>
+    {% if dlc_placeholders %}
+      <button class="btn btn-ghost btn-small" onclick="refreshDlc({{ game.appid }})" id="btn-refresh-dlc">
+        Подгрузить названия DLC ({{ dlc_placeholders }})
+      </button>
+    {% endif %}
   </div>
+
   <div class="dlc-groups">
     <div class="dlc-group">
-      <h3 class="dlc-group-title">DLC куплено / в библиотеке <span class="muted">({{ dlc_info|selectattr('owned')|list|length }})</span></h3>
+      <h3 class="dlc-group-title">DLC куплено / есть прогресс <span class="muted">({{ dlc_owned|length }})</span></h3>
       <div class="dlc-list">
-        {% set owned_dlc = dlc_info|selectattr('owned')|list %}
-        {% if not owned_dlc %}<div class="muted small">Нет купленных DLC из списка (или не обнаружено).</div>{% endif %}
-        {% for d in owned_dlc %}
-          <a class="dlc-item" href="https://store.steampowered.com/app/{{ d.appid }}" target="_blank" rel="noopener">
-            <span class="badge badge-green">Куплено</span>
-            <span>{{ d.name }} (appid {{ d.appid }})</span>
-          </a>
+        {% if not dlc_owned %}<div class="muted small">Нет DLC, определённых как купленные.</div>{% endif %}
+        {% for d in dlc_owned %}
+          <div class="dlc-item dlc-item-block">
+            <div class="dlc-item-head">
+              <a href="https://store.steampowered.com/app/{{ d.dlc_appid }}" target="_blank" rel="noopener">{{ d.name }}</a>
+              <span class="badge badge-green">Куплено</span>
+              {% if d.requires_check %}<span class="badge badge-amber">Требует проверки</span>{% endif %}
+            </div>
+            {% if d.related_names %}
+              <div class="muted small">Связанные достижения: {{ d.related_names[:6]|join(', ') }}{% if d.related_names|length > 6 %} и ещё {{ d.related_names|length - 6 }}{% endif %}</div>
+            {% else %}
+              <div class="muted small">Связанные достижения не найдены автоматически.</div>
+            {% endif %}
+          </div>
         {% endfor %}
       </div>
     </div>
+
     <div class="dlc-group">
-      <h3 class="dlc-group-title">DLC не куплено <span class="muted">({{ dlc_info|rejectattr('owned')|list|length }})</span></h3>
+      <h3 class="dlc-group-title">DLC не куплено <span class="muted">({{ dlc_not_owned|length }})</span></h3>
       <div class="dlc-list">
-        {% set not_owned_dlc = dlc_info|rejectattr('owned')|list %}
-        {% if not not_owned_dlc %}<div class="muted small">Все DLC из списка куплены.</div>{% endif %}
-        {% for d in not_owned_dlc %}
-          <a class="dlc-item" href="https://store.steampowered.com/app/{{ d.appid }}" target="_blank" rel="noopener">
-            <span class="badge badge-dim">Не куплено</span>
-            <span>{{ d.name }} (appid {{ d.appid }})</span>
-          </a>
+        {% if not dlc_not_owned %}<div class="muted small">Все определённые DLC куплены.</div>{% endif %}
+        {% for d in dlc_not_owned %}
+          <div class="dlc-item dlc-item-block">
+            <div class="dlc-item-head">
+              <a href="https://store.steampowered.com/app/{{ d.dlc_appid }}" target="_blank" rel="noopener">{{ d.name }}</a>
+              <span class="badge badge-dim">Не куплено</span>
+              {% if d.requires_check %}<span class="badge badge-amber">Требует проверки</span>{% endif %}
+            </div>
+            {% if d.related_names %}
+              <div class="muted small">Связанные достижения: {{ d.related_names[:6]|join(', ') }}{% if d.related_names|length > 6 %} и ещё {{ d.related_names|length - 6 }}{% endif %}</div>
+            {% else %}
+              <div class="muted small">Связанные достижения не найдены автоматически.</div>
+            {% endif %}
+          </div>
         {% endfor %}
       </div>
     </div>
   </div>
+
+  {% if dlc_unknown %}
+    <div class="dlc-unknown">
+      <h3 class="dlc-group-title">DLC — требует проверки <span class="muted">({{ dlc_unknown|length }})</span></h3>
+      <div class="dlc-list">
+        {% for d in dlc_unknown %}
+          <div class="dlc-item dlc-item-block">
+            <div class="dlc-item-head">
+              <a href="https://store.steampowered.com/app/{{ d.dlc_appid }}" target="_blank" rel="noopener">{{ d.name }}</a>
+              <span class="badge badge-amber">Требует проверки</span>
+            </div>
+            <div class="muted small">
+              Владение и связь с достижениями не определяются однозначно.
+              {% if d.related_names %}Возможные достижения: {{ d.related_names[:6]|join(', ') }}.{% endif %}
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    </div>
+  {% endif %}
 </section>
 {% endif %}
 
@@ -111,7 +155,7 @@
     </div>
     <div class="ach-controls">
       <label class="filter check"><input type="checkbox" id="filter-remaining" onchange="applyAchFilter()"> <span>Только оставшиеся</span></label>
-      <label class="filter check"><input type="checkbox" id="filter-unachievable" onchange="applyAchFilter()"> <span>Показать недостижимые</span></label>
+      <label class="filter check"><input type="checkbox" id="filter-unachievable" checked onchange="applyAchFilter()"> <span>Показать недостижимые</span></label>
       <span class="muted small" id="ach-count"></span>
     </div>
   </div>
@@ -128,7 +172,8 @@
       <button class="ach-card {% if a.achieved %}achieved{% else %}locked{% endif %} {% if a.unachievable %}is-unachievable{% endif %}"
         data-achieved="{{ 1 if a.achieved else 0 }}"
         data-unachievable="{{ 1 if a.unachievable else 0 }}"
-        onclick="openAchievement('{{ a.api_name|e }}')"
+        data-api="{{ a.api_name }}"
+        onclick="openAchievement(this.dataset.api)"
         id="ach-card-{{ a.api_name|replace(' ', '_')|replace('/', '_')|replace('.', '_')|replace(':','_') }}">
         <div class="ach-icon-wrap">
           <img class="ach-icon {% if not a.achieved %}gray{% endif %}" src="{{ iconGray if not a.achieved else icon }}" alt="" loading="lazy" onerror="this.style.display='none'">
@@ -143,7 +188,11 @@
             {% if a.hidden %}<span class="badge badge-dim">Скрытое</span>{% endif %}
             {% if hasGuide %}<span class="badge badge-green">Гайд</span>{% else %}<span class="badge badge-dim">Нет гайда</span>{% endif %}
             {% if hasHacks %}<span class="badge badge-amber">Лайфхаки</span>{% endif %}
-            {% if a.achieved and a.unlock_time %}<span class="badge badge-dim">{{ a.unlock_time }}</span>{% endif %}
+            {% if a.dlc_names %}
+              <span class="badge badge-purple">DLC: {{ a.dlc_names[0].name }}{% if a.dlc_names|length > 1 %} +{{ a.dlc_names|length - 1 }}{% endif %}</span>
+              {% if a.dlc_requires_check %}<span class="badge badge-amber">DLC?</span>{% endif %}
+            {% endif %}
+            {% if a.achieved and a.unlock_date %}<span class="badge badge-dim">{{ a.unlock_date }}</span>{% endif %}
           </div>
         </div>
       </button>
@@ -170,6 +219,7 @@
         <div class="modal-section-title">Описание</div>
         <div id="m-desc" class="m-desc"></div>
         <button id="m-spoiler-btn" class="btn btn-ghost btn-small hidden" onclick="toggleSpoiler()">Показать спойлер</button>
+        <div id="m-dlc" class="muted small" style="margin-top:10px;"></div>
       </div>
 
       <div class="modal-section">
@@ -253,5 +303,6 @@
   window.__GAME__ = {{ {'appid': game.appid, 'name': game.name} | tojson }};
   window.__ACHIEVEMENTS__ = {{ achievements_json | default('[]') | safe }};
   window.__BASE_URL__ = {{ base_url | tojson }};
+  window.__GUIDE_CACHE_DAYS__ = {{ guide_cache_days }};
 </script>
 {% include '_foot.html' %}

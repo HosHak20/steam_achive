@@ -1,6 +1,5 @@
-﻿import time, json, math, re, secrets
+import json, math, re, secrets
 from datetime import datetime, timezone
-from typing import Any
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()

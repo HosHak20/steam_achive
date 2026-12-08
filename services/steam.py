@@ -1,4 +1,5 @@
-﻿import asyncio
+import asyncio
+import re
 import time
 from typing import Any, Optional
 import httpx
@@ -50,25 +51,20 @@ def normalize_steam_id(inp: str) -> str | dict | None:
     s = (inp or "").strip()
     if not s:
         return None
-    m = re_search(r"steamcommunity\.com/profiles/(\d{17})", s)
+    m = re.search(r"steamcommunity\.com/profiles/(\d{17})", s, re.IGNORECASE)
     if m:
         return m.group(1)
-    m = re_search(r"steamcommunity\.com/id/([^/?#]+)", s)
+    m = re.search(r"steamcommunity\.com/id/([^/?#]+)", s, re.IGNORECASE)
     if m:
         return {"vanity": m.group(1)}
-    if re_fullmatch(r"\d{17}", s):
+    if re.fullmatch(r"\d{17}", s):
         return s
-    if re_fullmatch(r"\d+", s):
+    if re.fullmatch(r"\d+", s):
         return s  # let API validate
-    if re_fullmatch(r"[a-zA-Z0-9_-]{2,64}", s):
+    if re.fullmatch(r"[a-zA-Z0-9_-]{2,64}", s):
         return {"vanity": s}
     return None
 
-import re as _re
-def re_search(pattern, s):
-    return _re.search(pattern, s, _re.IGNORECASE)
-def re_fullmatch(pattern, s):
-    return _re.fullmatch(pattern, s)
 
 async def resolve_vanity(client: httpx.AsyncClient, api_key: str, vanity: str) -> Optional[str]:
     data = await steam_get(client, "/ISteamUser/ResolveVanityURL/v1/", {"key": api_key, "vanityurl": vanity})

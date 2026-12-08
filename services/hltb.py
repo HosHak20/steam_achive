@@ -1,7 +1,8 @@
-﻿import httpx
+import httpx
 
 # Best-effort HowLongToBeat lookup.
-# HLTB has no stable official public API; endpoints change. On failure return None => "нет данных".
+# HLTB has no stable official public API; endpoints change. On failure return
+# None => the UI shows "нет данных" instead of a fake estimate.
 async def search_hltb(client: httpx.AsyncClient, game_name: str) -> dict | None:
     name = (game_name or "").strip()
     if not name:
@@ -54,17 +55,26 @@ async def search_hltb(client: httpx.AsyncClient, game_name: str) -> dict | None:
                 break
             if lower in n or n in lower:
                 best = item
-        main = best.get("comp_main")
-        if main is None:
-            return None
-        hours = float(main)
-        if hours <= 0:
-            return None
-        # Newer API may return seconds; older hours. Heuristic.
-        if hours > 2000:
-            hours = hours / 3600.0
-        if hours > 500:
-            hours = hours / 3600.0
-        return {"hours": round(hours, 1), "source": "HowLongToBeat"}
+
+        # Prefer completionist estimate ("до 100%"), then main+extra, then main.
+        for key, label in (("comp_100", "100%"), ("comp_plus", "main+extra"), ("comp_main", "main")):
+            raw = best.get(key)
+            if raw is None:
+                continue
+            try:
+                hours = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if hours <= 0:
+                continue
+            # Some versions of the endpoint return seconds instead of hours.
+            if hours > 2000:
+                hours = hours / 3600.0
+            if hours > 500:
+                hours = hours / 3600.0
+            if hours <= 0 or hours > 2000:
+                continue
+            return {"hours": round(hours, 1), "source": f"HowLongToBeat ({label})"}
+        return None
     except Exception:
         return None

@@ -1,13 +1,17 @@
-﻿import sqlite3
+import sqlite3
 from contextlib import contextmanager
 from config import DB_PATH
+
 
 def get_conn():
     conn = sqlite3.connect(str(DB_PATH), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    # WAL allows the web process to read while a background sync writes.
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
+
 
 # A small helper for one-off queries
 @contextmanager
@@ -18,6 +22,28 @@ def db():
         conn.commit()
     finally:
         conn.close()
+
+
+def _table_columns(conn, table: str) -> set[str]:
+    try:
+        return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.DatabaseError:
+        return set()
+
+
+def _migrate(conn):
+    """Additive migrations for databases created by earlier versions."""
+    meta_cols = _table_columns(conn, "achievement_meta")
+    if meta_cols and "guide_screenshots_json" not in meta_cols:
+        conn.execute("ALTER TABLE achievement_meta ADD COLUMN guide_screenshots_json TEXT")
+    if meta_cols and "guide_manual" not in meta_cols:
+        conn.execute("ALTER TABLE achievement_meta ADD COLUMN guide_manual INTEGER NOT NULL DEFAULT 0")
+
+    game_cols = _table_columns(conn, "games")
+    if game_cols and "store_price" not in game_cols:
+        # Reserved for future use; kept explicit so older DBs stay compatible.
+        pass
+
 
 def init_db():
     with db() as conn:
@@ -93,6 +119,8 @@ def init_db():
             lifehacks_json TEXT,
             guide_cached_at TEXT,
             checklist_json TEXT,
+            guide_screenshots_json TEXT,
+            guide_manual INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL DEFAULT (datetime('now')),
             PRIMARY KEY (user_id, appid, api_name),
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -142,8 +170,27 @@ def init_db():
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
+        /* DLC metadata + heuristic achievement association.
+           owned: 1 = detected/owned, 0 = likely not owned, NULL = unknown. */
+        CREATE TABLE IF NOT EXISTS game_dlc (
+            user_id INTEGER NOT NULL,
+            appid INTEGER NOT NULL,
+            dlc_appid INTEGER NOT NULL,
+            name TEXT,
+            owned INTEGER,
+            confidence TEXT,
+            related_json TEXT DEFAULT '[]',
+            requires_check INTEGER NOT NULL DEFAULT 0,
+            store_cached_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (user_id, appid, dlc_appid),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
         CREATE INDEX IF NOT EXISTS idx_games_user ON games(user_id, is_wishlist);
         CREATE INDEX IF NOT EXISTS idx_achievements_user_app ON achievements(user_id, appid);
         CREATE INDEX IF NOT EXISTS idx_meta_user_app ON achievement_meta(user_id, appid);
         CREATE INDEX IF NOT EXISTS idx_snapshots_user_date ON progress_snapshots(user_id, snapshot_date);
+        CREATE INDEX IF NOT EXISTS idx_game_dlc_user_app ON game_dlc(user_id, appid);
         """)
+        _migrate(conn)
