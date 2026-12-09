@@ -20,6 +20,14 @@ services:
       GUIDE_RETRY_HOURS: "${GUIDE_RETRY_HOURS:-6}"
       STEAM_API_DELAY: "${STEAM_API_DELAY:-0.35}"
       STORE_API_DELAY: "${STORE_API_DELAY:-0.5}"
+      # Local AI (Ollama). In Docker localhost is the container itself, so use
+      # host.docker.internal (mapped below) or an explicit host/gateway address.
+      OLLAMA_URL: "${OLLAMA_URL:-http://host.docker.internal:11434}"
+      OLLAMA_EMBED_MODEL: "${OLLAMA_EMBED_MODEL:-bge-m3}"
+      OLLAMA_LLM_MODEL: "${OLLAMA_LLM_MODEL:-qwen2.5:1.5b-instruct}"
+      OLLAMA_TIMEOUT: "${OLLAMA_TIMEOUT:-120}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - /etc/steam_tracker_data:/app/data
       - /etc/steam_tracker_storage:/app/storage

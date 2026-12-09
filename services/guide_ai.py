@@ -20,19 +20,69 @@ import config
 log = logging.getLogger(__name__)
 
 _OLLAMA_SEMAPHORE = asyncio.Semaphore(2)
+_resolved_base_url: str | None = None
+_resolved_base_url_lock = asyncio.Lock()
+
+
+def _candidate_base_urls() -> list[str]:
+    configured = (config.OLLAMA_URL or "").rstrip("/")
+    urls: list[str] = []
+    if configured:
+        urls.append(configured)
+    # When running inside Docker, localhost points to the container, not the host.
+    # Try common host aliases/gateway as lazy fallbacks.
+    for fallback in ("http://host.docker.internal:11434", "http://172.17.0.1:11434"):
+        if fallback not in urls:
+            urls.append(fallback)
+    # de-dup while preserving order
+    out: list[str] = []
+    seen: set[str] = set()
+    for u in urls:
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+async def _resolve_base_url() -> str | None:
+    global _resolved_base_url
+    if _resolved_base_url is not None:
+        return _resolved_base_url or None
+    async with _resolved_base_url_lock:
+        if _resolved_base_url is not None:
+            return _resolved_base_url or None
+        for base in _candidate_base_urls():
+            try:
+                timeout = httpx.Timeout(3.0, connect=1.5)
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    r = await client.get(base + "/api/tags")
+                if r.status_code == 200:
+                    _resolved_base_url = base
+                    log.info("ollama detected at %s", base)
+                    return base
+            except Exception:
+                continue
+        # remember negative result briefly by leaving as empty string; callers may retry later
+        _resolved_base_url = ""
+        return None
 
 
 def _base_url() -> str:
+    # sync accessor for config/debug; actual requests use async resolver.
     return (config.OLLAMA_URL or "").rstrip("/")
 
 
 def enabled() -> bool:
-    return bool(_base_url())
+    # Enabled when an URL is configured; actual availability is checked lazily.
+    return bool((config.OLLAMA_URL or "").strip())
 
 
 async def _post(path: str, payload: dict, timeout: float | None = None) -> dict | None:
-    url = _base_url()
-    if not url:
+    base = await _resolve_base_url()
+    if not base:
+        # allow retry on next call (host may start later)
+        global _resolved_base_url
+        _resolved_base_url = None
         return None
     try:
         timeout_value = timeout or config.OLLAMA_TIMEOUT
@@ -40,13 +90,15 @@ async def _post(path: str, payload: dict, timeout: float | None = None) -> dict 
         client_timeout = httpx.Timeout(timeout_value, connect=min(3.0, float(timeout_value)))
         async with _OLLAMA_SEMAPHORE:
             async with httpx.AsyncClient(timeout=client_timeout) as client:
-                r = await client.post(url + path, json=payload)
+                r = await client.post(base + path, json=payload)
                 if r.status_code != 200:
                     log.warning("ollama %s -> %s: %s", path, r.status_code, r.text[:200])
                     return None
                 return r.json()
     except Exception as e:
         log.info("ollama unavailable (%s): %s", path, e)
+        # reset so next request can re-resolve (container/host networking may change)
+        _resolved_base_url = None
         return None
 
 
