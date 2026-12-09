@@ -176,7 +176,7 @@
         onclick="openAchievement(this.dataset.api)"
         id="ach-card-{{ a.api_name|replace(' ', '_')|replace('/', '_')|replace('.', '_')|replace(':','_') }}">
         <div class="ach-icon-wrap">
-          <img class="ach-icon {% if not a.achieved %}gray{% endif %}" src="{{ iconGray if not a.achieved else icon }}" alt="" loading="lazy" onerror="this.style.display='none'">
+          <img class="ach-icon {% if not a.achieved %}gray{% endif %}" src="{{ iconGray if not a.achieved else icon }}" data-fallback="{{ (a.icon_gray or a.icon or '') if not a.achieved else (a.icon or a.icon_gray or '') }}" alt="" loading="lazy" onerror="var fb=this.getAttribute('data-fallback'); if(fb && this.getAttribute('src')!==fb){this.src=fb; this.removeAttribute('data-fallback');} else {this.style.display='none';}">
           {% if a.unachievable %}<span class="ach-flag bad" title="Недостижимо">!</span>{% endif %}
           {% if a.achieved %}<span class="ach-flag ok" title="Получено">✓</span>{% endif %}
         </div>
