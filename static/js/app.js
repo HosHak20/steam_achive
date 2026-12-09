@@ -442,6 +442,12 @@
       return { ru: 'Ищем гайды…', en: 'Searching for guides…' };
     }
     const reason = (a.guide_reason || '').trim();
+    if (a.guide_status === 'error') {
+      return {
+        ru: reason ? ('Ошибка поиска: ' + reason) : 'Ошибка поиска гайда.',
+        en: reason ? ('Search error: ' + reason) : 'Guide search failed.',
+      };
+    }
     return {
       ru: reason ? ('Гайд не найден: ' + reason) : 'Гайд не найден. Можно добавить вручную ниже.',
       en: reason ? ('No guide found: ' + reason) : 'No guide found. You can add one manually below.',
@@ -481,7 +487,10 @@
         srcEl.textContent = 'Гайд заполнен вручную.';
       } else {
         const reason = (a.guide_reason || '').trim();
-        srcEl.innerHTML = (reason ? 'Гайд не найден: ' + escapeHtml(reason) : 'Источник: не найден.') +
+        const label = a.guide_status === 'error'
+          ? (reason ? 'Ошибка поиска: ' + escapeHtml(reason) : 'Ошибка поиска гайда.')
+          : (reason ? 'Гайд не найден: ' + escapeHtml(reason) : 'Источник: не найден.');
+        srcEl.innerHTML = label +
           ' <button class="btn btn-ghost btn-small" onclick="retryGuide()">Повторить поиск</button>';
       }
     }

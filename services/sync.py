@@ -1,12 +1,13 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 
 import httpx
 
 import config
-from db import get_conn
+from db import get_conn, ensure_schema, is_schema_error, is_locked_error
 from utils import now_iso, today_str, days_since, safe_json_loads
 from services import steam, store, hltb, guides, dlc
 
@@ -36,6 +37,25 @@ def _get_user(user_id: int):
         return dict(row) if row else None
     finally:
         conn.close()
+
+
+def _query_schema_retry(conn, sql: str, params: tuple, one: bool = False):
+    """Run a read query, applying pending migrations once if the schema is old.
+
+    Returns ``(rows, conn)`` because the connection is reopened when the DB has
+    to be migrated. Callers must keep using the returned connection.
+    """
+    try:
+        cur = conn.execute(sql, params)
+        return (cur.fetchone() if one else cur.fetchall()), conn
+    except sqlite3.OperationalError as e:
+        if not is_schema_error(e):
+            raise
+        conn.close()
+        ensure_schema(force=True)
+        conn = get_conn()
+        cur = conn.execute(sql, params)
+        return (cur.fetchone() if one else cur.fetchall()), conn
 
 
 def _upsert_game(conn, user_id: int, game: dict, is_wishlist: int = 0):
@@ -648,20 +668,21 @@ async def refresh_guides_for_game(user_id: int, appid: int, force: bool = False)
     user = _get_user(user_id)
     if not user:
         raise ValueError("User not found")
+    ensure_schema()
     conn = get_conn()
     try:
         game = conn.execute("SELECT * FROM games WHERE user_id=? AND appid=? AND is_wishlist=0", (user_id, appid)).fetchone()
         if not game:
             raise ValueError("Game not found")
         game = dict(game)
-        achs = conn.execute("""
+        achs, conn = _query_schema_retry(conn, """
             SELECT a.api_name, a.display_name, a.description, a.achieved,
                    m.guide_cached_at, m.guide_manual, m.lifehacks_json
             FROM achievements a
             LEFT JOIN achievement_meta m ON m.user_id=a.user_id AND m.appid=a.appid AND m.api_name=a.api_name
             WHERE a.user_id=? AND a.appid=?
             ORDER BY a.achieved ASC, a.display_name ASC
-        """, (user_id, appid)).fetchall()
+        """, (user_id, appid))
         updated = 0
         processed = 0
         guide_cache: dict = {}
@@ -697,16 +718,26 @@ async def refresh_guides_for_game(user_id: int, appid: int, force: bool = False)
                     )
                     if saved["ok"]:
                         updated += 1
-                except Exception:
-                    conn.execute("""
-                        INSERT INTO achievement_meta (user_id, appid, api_name, guide_status, guide_reason, guide_checked_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(user_id, appid, api_name) DO UPDATE SET
-                            guide_status=excluded.guide_status,
-                            guide_reason=excluded.guide_reason,
-                            guide_checked_at=excluded.guide_checked_at,
-                            updated_at=excluded.updated_at
-                    """, (user_id, appid, a["api_name"], "error", "внутренняя ошибка поиска", now_iso(), now_iso()))
+                except Exception as exc:
+                    if is_locked_error(exc):
+                        reason = "база данных занята (идёт синхронизация)"
+                    elif is_schema_error(exc):
+                        reason = "схема базы данных устарела, перезапустите приложение"
+                    else:
+                        reason = "внутренняя ошибка поиска"
+                    try:
+                        conn.execute("""
+                            INSERT INTO achievement_meta (user_id, appid, api_name, guide_status, guide_reason, guide_checked_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(user_id, appid, api_name) DO UPDATE SET
+                                guide_status=excluded.guide_status,
+                                guide_reason=excluded.guide_reason,
+                                guide_checked_at=excluded.guide_checked_at,
+                                updated_at=excluded.updated_at
+                        """, (user_id, appid, a["api_name"], "error", reason, now_iso(), now_iso()))
+                    except Exception:
+                        # Never let a status-write failure abort the whole refresh.
+                        pass
                 conn.commit()
                 await asyncio.sleep(0.15)
         return {"updated": updated, "total": len(achs), "processed": processed}
@@ -721,6 +752,7 @@ async def fetch_guide_for_achievement(user_id: int, appid: int, api_name: str, f
     reports a human-readable reason if nothing was found. Repeated failures are
     throttled by GUIDE_RETRY_HOURS; ``force=True`` (the retry button) bypasses it.
     """
+    ensure_schema()
     conn = get_conn()
     try:
         game = conn.execute(
@@ -731,7 +763,7 @@ async def fetch_guide_for_achievement(user_id: int, appid: int, api_name: str, f
             return {"status": "error", "reason": "Игра не найдена в библиотеке."}
         game = dict(game)
 
-        row = conn.execute("""
+        row, conn = _query_schema_retry(conn, """
             SELECT a.api_name, a.display_name, a.description,
                    m.guide_manual, m.guide_ru, m.guide_en, m.guide_source, m.guide_url,
                    m.lifehacks_json, m.guide_screenshots_json, m.guide_cached_at,
@@ -740,7 +772,7 @@ async def fetch_guide_for_achievement(user_id: int, appid: int, api_name: str, f
             LEFT JOIN achievement_meta m
               ON m.user_id=a.user_id AND m.appid=a.appid AND m.api_name=a.api_name
             WHERE a.user_id=? AND a.appid=? AND a.api_name=?
-        """, (user_id, appid, api_name)).fetchone()
+        """, (user_id, appid, api_name), one=True)
         if not row:
             return {"status": "error", "reason": "Достижение не найдено."}
         row = dict(row)

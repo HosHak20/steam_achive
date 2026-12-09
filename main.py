@@ -1,6 +1,8 @@
 import json
 import base64
+import logging
 import re
+import sqlite3
 import time
 from datetime import datetime, timezone
 
@@ -11,7 +13,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
 import config
-from db import init_db, get_conn
+from db import init_db, get_conn, ensure_schema, is_schema_error, is_locked_error
 from utils import now_iso, safe_json_loads, slug_token, sanitize_filename
 from services import steam as steam_svc
 from services import dlc as dlc_svc
@@ -135,6 +137,35 @@ def recompute_game_totals(conn, user_id: int, appid: int):
 @app.on_event("startup")
 def on_startup():
     init_db()
+
+
+log = logging.getLogger("steam_tracker")
+
+
+@app.exception_handler(sqlite3.OperationalError)
+async def sqlite_operational_error(request: Request, exc: sqlite3.OperationalError):
+    """Turn database-level failures into a readable message instead of a raw 500."""
+    log.error("SQLite OperationalError on %s: %s", request.url.path, exc)
+    if is_schema_error(exc):
+        # The live DB is older than the code (e.g. an update was deployed but
+        # the process/database was not migrated). Migrate now and ask for a reload.
+        try:
+            ensure_schema(force=True)
+        except Exception:
+            log.exception("Schema self-heal failed")
+        message = "База данных обновляется. Обновите страницу."
+    elif is_locked_error(exc):
+        message = "База данных занята (идёт синхронизация). Попробуйте ещё раз через минуту."
+    else:
+        message = "Ошибка базы данных. Попробуйте ещё раз."
+
+    if request.url.path.startswith("/api") or request.url.path.endswith("/guide"):
+        return JSONResponse({"error": message, "detail": str(exc)}, status_code=503)
+    return HTMLResponse(
+        f"<html><body style='font-family:sans-serif;padding:40px'>"
+        f"<h1>503</h1><p>{message}</p></body></html>",
+        status_code=503,
+    )
 
 
 # -------------------- Auth --------------------
@@ -410,12 +441,28 @@ def dashboard(
 
 # -------------------- Game page --------------------
 
+def _load_achievement_rows(conn, user_id: int, appid: int):
+    return conn.execute(
+        """
+        SELECT a.*, m.guide_ru, m.guide_en, m.guide_source, m.guide_url, m.lifehacks_json,
+               m.guide_cached_at, m.checklist_json, m.guide_screenshots_json,
+               m.guide_status, m.guide_reason, m.guide_checked_at
+        FROM achievements a
+        LEFT JOIN achievement_meta m ON m.user_id=a.user_id AND m.appid=a.appid AND m.api_name=a.api_name
+        WHERE a.user_id=? AND a.appid=?
+        ORDER BY a.achieved DESC, a.unachievable ASC, a.display_name ASC
+        """,
+        (user_id, appid),
+    ).fetchall()
+
+
 @app.get("/game/{appid}", response_class=HTMLResponse)
 def game_page(request: Request, appid: int):
     user = require_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
     user_id = user["id"]
+    ensure_schema()
     conn = get_conn()
     try:
         game = conn.execute("SELECT * FROM games WHERE user_id=? AND appid=? AND is_wishlist=0", (user_id, appid)).fetchone()
@@ -442,18 +489,16 @@ def game_page(request: Request, appid: int):
             except Exception:
                 dlc_rows_raw = []
 
-        ach_rows = conn.execute(
-            """
-            SELECT a.*, m.guide_ru, m.guide_en, m.guide_source, m.guide_url, m.lifehacks_json,
-                   m.guide_cached_at, m.checklist_json, m.guide_screenshots_json,
-                   m.guide_status, m.guide_reason, m.guide_checked_at
-            FROM achievements a
-            LEFT JOIN achievement_meta m ON m.user_id=a.user_id AND m.appid=a.appid AND m.api_name=a.api_name
-            WHERE a.user_id=? AND a.appid=?
-            ORDER BY a.achieved DESC, a.unachievable ASC, a.display_name ASC
-            """,
-            (user_id, appid),
-        ).fetchall()
+        try:
+            ach_rows = _load_achievement_rows(conn, user_id, appid)
+        except sqlite3.OperationalError as e:
+            if not is_schema_error(e):
+                raise
+            # Live DB is older than the code: migrate once, then retry.
+            conn.close()
+            ensure_schema(force=True)
+            conn = get_conn()
+            ach_rows = _load_achievement_rows(conn, user_id, appid)
         shots_rows = conn.execute("SELECT * FROM screenshots WHERE user_id=? AND appid=? ORDER BY id DESC", (user_id, appid)).fetchall()
     finally:
         conn.close()
@@ -625,6 +670,12 @@ async def game_refresh_guides(request: Request, appid: int):
         # bypassing the GUIDE_CACHE_DAYS interval.
         result = await refresh_guides_for_game(user["id"], appid, force=True)
         return JSONResponse({"ok": True, **result})
+    except sqlite3.OperationalError as e:
+        if is_locked_error(e):
+            return JSONResponse({"error": "База данных занята (идёт синхронизация). Попробуйте позже."}, status_code=503)
+        if is_schema_error(e):
+            return JSONResponse({"error": "База данных обновляется. Обновите страницу."}, status_code=503)
+        return JSONResponse({"error": f"Ошибка базы данных: {e}"}, status_code=500)
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
@@ -649,6 +700,14 @@ async def game_fetch_guide(request: Request, appid: int):
             user["id"], appid, api_name, force=bool(body.get("force"))
         )
         return JSONResponse({"ok": True, **result})
+    except sqlite3.OperationalError as e:
+        if is_locked_error(e):
+            reason = "база данных занята (идёт синхронизация), попробуйте позже"
+        elif is_schema_error(e):
+            reason = "база данных обновляется, обновите страницу"
+        else:
+            reason = f"ошибка базы данных ({e})"
+        return JSONResponse({"ok": False, "status": "error", "reason": reason})
     except Exception as e:
         return JSONResponse({
             "ok": False, "status": "error", "reason": f"ошибка поиска ({e.__class__.__name__})"

@@ -1,6 +1,40 @@
 import sqlite3
+import threading
 from contextlib import contextmanager
 from config import DB_PATH
+
+# Migrations run once per process at startup. A long-running deployment can
+# still be pointed at a database created by an older version (e.g. a second
+# worker started before an update), so callers may re-apply migrations on
+# demand via ensure_schema().
+_schema_lock = threading.Lock()
+_schema_ready = False
+
+
+def is_schema_error(exc: BaseException) -> bool:
+    """True when SQLite complains about a column/table that is not there yet."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return (
+        "no such column" in msg
+        or "no such table" in msg
+        or "has no column named" in msg
+        or "no column named" in msg
+        or "on conflict clause does not match" in msg
+    )
+
+
+def is_locked_error(exc: BaseException) -> bool:
+    """True when SQLite could not take a lock (usually a concurrent sync)."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return (
+        "database is locked" in msg
+        or "database table is locked" in msg
+        or "database is busy" in msg
+    )
 
 
 def get_conn():
@@ -45,6 +79,23 @@ def _migrate(conn):
     if meta_cols and "guide_checked_at" not in meta_cols:
         conn.execute("ALTER TABLE achievement_meta ADD COLUMN guide_checked_at TEXT")
 
+    # UPSERT (ON CONFLICT(user_id, appid, api_name)) needs a matching UNIQUE
+    # constraint. Old/hand-made databases may not have the composite primary
+    # key, which otherwise surfaces as OperationalError on every save.
+    if meta_cols:
+        info = conn.execute("PRAGMA table_info(achievement_meta)").fetchall()
+        pk_cols = {row["name"] for row in info if row["pk"]}
+        if not {"user_id", "appid", "api_name"} <= pk_cols:
+            try:
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_meta_unique_achievement "
+                    "ON achievement_meta(user_id, appid, api_name)"
+                )
+            except sqlite3.DatabaseError:
+                # Duplicate rows block the index; keep the DB usable and let
+                # the normal queries work without UPSERT support.
+                pass
+
     game_cols = _table_columns(conn, "games")
     if game_cols and "store_price" not in game_cols:
         # Reserved for future use; kept explicit so older DBs stay compatible.
@@ -52,6 +103,7 @@ def _migrate(conn):
 
 
 def init_db():
+    global _schema_ready
     with db() as conn:
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS users (
@@ -203,3 +255,20 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_game_dlc_user_app ON game_dlc(user_id, appid);
         """)
         _migrate(conn)
+    _schema_ready = True
+
+
+def ensure_schema(force: bool = False) -> None:
+    """Apply additive migrations if they have not run in this process yet.
+
+    Also used to self-heal when a query fails because the live database is
+    older than the code (``no such column`` / ``has no column named``).
+    """
+    global _schema_ready
+    if _schema_ready and not force:
+        return
+    with _schema_lock:
+        if _schema_ready and not force:
+            return
+        init_db()
+        _schema_ready = True
