@@ -1,7 +1,8 @@
 ﻿"""Optional local-AI helpers for guide search (Ollama).
 
 Step 2: rank/filter guide candidates with embeddings (bge-m3 by default).
-Step 3: normalize a guide into clear steps with a small local LLM.
+Step 3: synthesize one guide from several sources (or normalize a single one)
+with a small local LLM, only on the manual button.
 
 Both are best-effort: if Ollama is unavailable, callers fall back to heuristics.
 """
@@ -282,6 +283,227 @@ No extra keys, no code fences."""
     guide = guide[:8000]
     short = short[:500]
     out = {"guide": guide, "short": short, "model": model}
+    if str(language).lower().startswith("ru"):
+        out["guide_ru"] = guide
+    else:
+        out["guide_en"] = guide
+    return out
+
+
+def _extract_json_text_field(raw: str, field: str) -> str:
+    """Pull a string field out of JSON that may be cut off or malformed.
+
+    Small local models occasionally exceed the token budget and return valid
+    JSON prefix without the closing brace. Recovering the ``guide`` text still
+    gives the user a usable draft instead of dumping raw JSON into the modal.
+    """
+    m = re.search(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % re.escape(field), raw or "")
+    if not m:
+        return ""
+    try:
+        return str(json.loads('"' + m.group(1) + '"'))
+    except Exception:
+        return m.group(1).replace("\\n", "\n").replace('\\"', '"')
+
+
+def _first_sentence(text: str, limit: int = 300) -> str:
+    t = re.sub(r"^[#>*\-\s]+", "", (text or "").strip())
+    if not t:
+        return ""
+    first = re.split(r"(?<=[.!?])\s+", t, maxsplit=1)[0]
+    return first.strip()[:limit]
+
+
+def _dedupe_numbered_blocks(text: str) -> str:
+    """Remove identical numbered steps that small models tend to repeat.
+
+    Only blocks with exactly the same text (ignoring the leading number) are
+    dropped; the remaining numbered steps are renumbered.
+    """
+    lines = (text or "").splitlines()
+    preamble: list[str] = []
+    blocks: list[list[str]] = []
+    current: list[str] | None = None
+    for line in lines:
+        if re.match(r"^\s*\d+[.)]\s+", line):
+            if current:
+                blocks.append(current)
+            current = [line]
+        elif current is not None:
+            current.append(line)
+        else:
+            preamble.append(line)
+    if current:
+        blocks.append(current)
+    if len(blocks) < 2:
+        return text
+
+    def key(block: list[str]) -> str:
+        body = "\n".join(block)
+        body = re.sub(r"^\s*\d+[.)]\s+", "", body, count=1)
+        return re.sub(r"[\s#*`_]+", " ", body).strip().lower()
+
+    seen: set[str] = set()
+    kept: list[str] = []
+    n = 0
+    for block in blocks:
+        k = key(block)
+        if k and k in seen:
+            continue
+        seen.add(k)
+        n += 1
+        first = re.sub(r"^\s*\d+[.)]\s+", f"{n}. ", block[0], count=1)
+        kept.extend([first] + block[1:])
+    return "\n".join(preamble + kept)
+
+
+async def synthesize_guides(
+    *,
+    game_name: str,
+    achievement_name: str,
+    achievement_description: str,
+    sources: list[dict],
+    language: str = "ru",
+) -> dict | None:
+    """Combine several guide texts into one clean guide with the local LLM.
+
+    ``sources`` is a list of dicts with ``source``, ``url`` and ``text``.
+    Returns dict with guide/short/used_sources/missing, or None on failure.
+    """
+    items = [s for s in (sources or []) if (s.get("text") or "").strip()]
+    items = items[: max(1, int(config.GUIDE_AI_SYNTH_MAX_SOURCES))]
+    if not items:
+        return None
+
+    # Enforce the prompt budget even if a caller passes larger texts: the
+    # collect_guides_for_ai helper already slices, but this keeps the endpoint
+    # and any direct callers bounded for a small CPU model.
+    total_budget = max(1500, int(config.GUIDE_AI_SYNTH_MAX_CHARS))
+    per_source = max(600, total_budget // len(items))
+    bounded: list[dict] = []
+    for s in items:
+        bounded.append({
+            **s,
+            "text": str(s.get("text") or "").strip()[:per_source],
+        })
+    items = bounded
+
+    blocks: list[str] = []
+    for i, s in enumerate(items, 1):
+        name = (s.get("source") or "unknown").strip()
+        url = (s.get("url") or "").strip()
+        blocks.append(
+            f"--- SOURCE {i}: {name}" + (f" ({url})" if url else "") + " ---\n"
+            + str(s.get("text") or "").strip()
+        )
+    joined = "\n\n".join(blocks)
+
+    lang = "Russian" if str(language).lower().startswith("ru") else "English"
+    system = (
+        "You combine multiple Steam achievement guides into one reliable guide. "
+        "Use ONLY facts present in the numbered sources. Never invent steps, items, "
+        "locations, or requirements. If the sources disagree, prefer the most specific "
+        "and complete explanation and note the disagreement. If the sources do not "
+        "contain the needed information, say what is missing instead of guessing. "
+        "Ignore navigation, ads, comments, and unrelated achievements. "
+        "Be concise: at most 8 steps and about 200-250 words. Never repeat the same "
+        "instruction for every collectible item; group them and point to the source list. "
+        "Do not repeat identical steps."
+    )
+    user = f"""Game: {game_name}
+Achievement: {achievement_name}
+Description: {achievement_description or 'n/a'}
+
+NUMBERED SOURCES:
+{joined}
+
+Task: write one clean guide for unlocking this achievement using ONLY the sources above.
+Write the final guide in {lang}. If the sources are in another language, translate the meaning into {lang} without adding or changing facts.
+Format: markdown with a one-sentence summary, then numbered steps (max 8), then a short Notes section only if the sources contain warnings. Do not repeat one step per collectible; summarize and refer to the source list.
+Return STRICT JSON with keys:
+- "guide": string (markdown as described above)
+- "short": string (one-sentence summary)
+No extra keys, no code fences."""
+
+    model = config.OLLAMA_LLM_MODEL or "qwen2.5:1.5b-instruct"
+    data = await _post(
+        "/api/chat",
+        {
+            "model": model,
+            "stream": False,
+            "format": "json",
+            "options": {
+                "temperature": 0.15,
+                "top_p": 0.9,
+                "repeat_penalty": 1.2,
+                "num_predict": 800,
+            },
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        },
+        timeout=max(45.0, config.OLLAMA_TIMEOUT),
+    )
+    if not data:
+        return None
+    msg = ((data.get("message") or {}).get("content")) or data.get("response") or ""
+    msg = _strip_code_fences(str(msg))
+    if not msg:
+        return None
+    obj: dict | None = None
+    try:
+        parsed = json.loads(msg)
+        if isinstance(parsed, dict):
+            obj = parsed
+    except Exception:
+        obj = None
+
+    if obj is None:
+        # Truncated/invalid JSON: salvage the fields we can.
+        guide = _extract_json_text_field(msg, "guide")
+        short = _extract_json_text_field(msg, "short")
+        missing = _extract_json_text_field(msg, "missing")
+        used = None
+        if not guide:
+            # Last resort: treat the whole answer as the guide text.
+            guide = re.sub(r'^\s*\{?\s*"guide"\s*:\s*"?', "", msg).strip()
+            guide = re.sub(r'"?\s*\}?\s*$', "", guide).strip()
+            short = _first_sentence(guide)
+    else:
+        guide = str((obj.get("guide") or "")).strip()
+        short = str((obj.get("short") or "")).strip()
+        missing = str((obj.get("missing") or "")).strip()
+        used = obj.get("used_sources")
+        if not guide:
+            guide = _extract_json_text_field(msg, "guide")
+
+    if not guide:
+        return None
+    if not short:
+        short = _first_sentence(guide)
+
+    used_clean: list[int] = []
+    if isinstance(used, list):
+        for x in used:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if 1 <= n <= len(items) and n not in used_clean:
+                used_clean.append(n)
+
+    guide = _dedupe_numbered_blocks(guide)
+    guide = guide[:8000]
+    short = short[:500]
+    missing = missing[:500]
+    out = {
+        "guide": guide,
+        "short": short,
+        "missing": missing,
+        "used_sources": used_clean,
+        "model": model,
+    }
     if str(language).lower().startswith("ru"):
         out["guide_ru"] = guide
     else:

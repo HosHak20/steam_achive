@@ -414,6 +414,177 @@ async def _rank_candidates(
     return merged
 
 
+def _ai_snippet(text: str, achievement_name: str, budget: int) -> str:
+    """Cut a source to ``budget`` chars, preferring a window around the
+    achievement name so the model still sees the relevant part of a long guide."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    budget = max(400, int(budget))
+    if len(t) <= budget:
+        return t
+    name = (achievement_name or "").strip()
+    if name:
+        idx = t.lower().find(name.lower())
+        if idx != -1:
+            start = max(0, idx - budget // 4)
+            end = min(len(t), start + budget)
+            start = max(0, end - budget)
+            return t[start:end].strip()
+    return t[:budget]
+
+
+async def _collect_candidates(
+    client: httpx.AsyncClient,
+    *,
+    appid: int,
+    game_name: str,
+    achievement_name: str,
+    cache: dict | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Collect guide candidates from Steam + external sources."""
+    cache = cache if cache is not None else {}
+    reasons: list[str] = []
+
+    if "_steam_guides" not in cache:
+        cache["_steam_guides"] = await _search_steam_guides(client, appid)
+    guides, list_reason = cache.get("_steam_guides") or ([], "")
+    if list_reason:
+        reasons.append(list_reason)
+
+    details = cache.setdefault("_steam_details", {})
+    candidates: list[dict] = []
+
+    for g in guides:
+        url = g["url"]
+        if url not in details:
+            details[url] = await _fetch_steam_guide_detail(client, url)
+        detail = details.get(url)
+        if not detail or not detail.get("body"):
+            continue
+        full_body = (detail.get("body") or "")[:16000]
+        section = _pick_relevant_section(full_body, achievement_name)
+        mentions = bool(achievement_name) and achievement_name.lower() in (section or full_body).lower()
+        source = "Steam Community Guide (official)" if g.get("is_official") else "Steam Community Guide"
+        body_for_result = full_body or section
+        candidates.append({
+            "body": body_for_result,
+            "section": section,
+            "full_body": full_body,
+            "title": g.get("title") or "",
+            "url": g["url"],
+            "source": source,
+            "screenshots": detail.get("screenshots") or [],
+            "mentions_name": mentions,
+            "is_official": bool(g.get("is_official")),
+            "origin": "steam",
+        })
+
+    if guides and not candidates:
+        reasons.append("гайды Steam найдены, но текст не удалось извлечь")
+
+    sh, sh_reason = await _search_steamhunters(client, appid, achievement_name)
+    if sh and (sh.get("body") or "").strip():
+        candidates.append({
+            "body": sh["body"],
+            "url": sh.get("url") or "",
+            "source": sh.get("source") or "SteamHunters",
+            "screenshots": sh.get("screenshots") or [],
+            "mentions_name": True,
+            "is_official": False,
+            "origin": "steamhunters",
+        })
+    elif sh_reason:
+        reasons.append(sh_reason)
+
+    tsa, tsa_reason = await _search_truesteamachievements(client, game_name, achievement_name)
+    if tsa and (tsa.get("body") or "").strip():
+        candidates.append({
+            "body": tsa["body"],
+            "url": tsa.get("url") or "",
+            "source": tsa.get("source") or "TrueSteamAchievements",
+            "screenshots": tsa.get("screenshots") or [],
+            "mentions_name": True,
+            "is_official": False,
+            "origin": "tsa",
+        })
+    elif tsa_reason:
+        reasons.append(tsa_reason)
+
+    return candidates, reasons
+
+
+async def collect_guides_for_ai(
+    client: httpx.AsyncClient,
+    *,
+    appid: int,
+    game_name: str,
+    achievement_name: str,
+    achievement_description: str = "",
+    max_sources: int = 3,
+    total_chars: int = 8000,
+    cache: dict | None = None,
+) -> list[dict]:
+    """Pick up to ``max_sources`` distinct guide texts for LLM synthesis.
+
+    Unlike the parser, this does not commit to a single narrow fragment: it
+    ranks sources cheaply and gives the LLM a sliced window of each so it can
+    decide which parts are relevant. Total payload is bounded by
+    ``total_chars`` to keep the CPU model fast and within context.
+    """
+    candidates, _ = await _collect_candidates(
+        client,
+        appid=appid,
+        game_name=game_name,
+        achievement_name=achievement_name,
+        cache=cache,
+    )
+    if not candidates:
+        return []
+
+    for c in candidates:
+        c["heuristic_score"] = _heuristic_score(
+            c.get("section") or c.get("body") or "",
+            achievement_name=achievement_name,
+            achievement_description=achievement_description,
+            game_name=game_name,
+        )
+    candidates.sort(key=lambda c: c.get("heuristic_score", -999), reverse=True)
+    mentioned = [c for c in candidates if c.get("mentions_name")]
+    ordered = mentioned + [c for c in candidates if not c.get("mentions_name")]
+
+    selected: list[dict] = []
+    seen_keys: set[str] = set()
+    for c in ordered:
+        text = (c.get("full_body") or c.get("body") or "").strip()
+        if not text:
+            continue
+        key = (c.get("url") or "") or text[:120]
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        selected.append({
+            "source": c.get("source") or "",
+            "url": c.get("url") or "",
+            "title": c.get("title") or "",
+            "_text": text,
+        })
+        if len(selected) >= max(1, int(max_sources)):
+            break
+
+    if not selected:
+        return []
+    per_source = max(1200, int(total_chars) // len(selected))
+    out: list[dict] = []
+    for item in selected:
+        snippet = _ai_snippet(item.pop("_text"), achievement_name, per_source)
+        if not snippet:
+            continue
+        item["text"] = snippet
+        out.append(item)
+    return out
+
+
 async def find_guide_for_achievement(
     client: httpx.AsyncClient,
     *,
@@ -442,73 +613,13 @@ async def find_guide_for_achievement(
     reasons: list[str] = []
 
     try:
-        if "_steam_guides" not in cache:
-            cache["_steam_guides"] = await _search_steam_guides(client, appid)
-        guides, list_reason = cache.get("_steam_guides") or ([], "")
-        if list_reason:
-            reasons.append(list_reason)
-
-        details = cache.setdefault("_steam_details", {})
-        candidates: list[dict] = []
-
-        for g in guides:
-            url = g["url"]
-            if url not in details:
-                details[url] = await _fetch_steam_guide_detail(client, url)
-            detail = details.get(url)
-            if not detail or not detail.get("body"):
-                continue
-            full_body = (detail.get("body") or "")[:16000]
-            section = _pick_relevant_section(full_body, achievement_name)
-            mentions = bool(achievement_name) and achievement_name.lower() in (section or full_body).lower()
-            source = "Steam Community Guide (official)" if g.get("is_official") else "Steam Community Guide"
-            # Prefer the full guide text for the saved result so manual AI step has
-            # full context (parser may pick a wrong narrow section). The section is
-            # still used for candidate ranking/scoring.
-            body_for_result = full_body or section
-            candidates.append({
-                "body": body_for_result,
-                "section": section,
-                "full_body": full_body,
-                "url": g["url"],
-                "source": source,
-                "screenshots": detail.get("screenshots") or [],
-                "mentions_name": mentions,
-                "is_official": bool(g.get("is_official")),
-                "origin": "steam",
-            })
-
-        if guides and not candidates:
-            reasons.append("гайды Steam найдены, но текст не удалось извлечь")
-
-        # External fallbacks as candidates (used when Steam gives nothing good).
-        sh, sh_reason = await _search_steamhunters(client, appid, achievement_name)
-        if sh and (sh.get("body") or "").strip():
-            candidates.append({
-                "body": sh["body"],
-                "url": sh.get("url") or "",
-                "source": sh.get("source") or "SteamHunters",
-                "screenshots": sh.get("screenshots") or [],
-                "mentions_name": True,
-                "is_official": False,
-                "origin": "steamhunters",
-            })
-        elif sh_reason:
-            reasons.append(sh_reason)
-
-        tsa, tsa_reason = await _search_truesteamachievements(client, game_name, achievement_name)
-        if tsa and (tsa.get("body") or "").strip():
-            candidates.append({
-                "body": tsa["body"],
-                "url": tsa.get("url") or "",
-                "source": tsa.get("source") or "TrueSteamAchievements",
-                "screenshots": tsa.get("screenshots") or [],
-                "mentions_name": True,
-                "is_official": False,
-                "origin": "tsa",
-            })
-        elif tsa_reason:
-            reasons.append(tsa_reason)
+        candidates, reasons = await _collect_candidates(
+            client,
+            appid=appid,
+            game_name=game_name,
+            achievement_name=achievement_name,
+            cache=cache,
+        )
 
         chosen = None
         if candidates:

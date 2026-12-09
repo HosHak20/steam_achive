@@ -26,6 +26,9 @@ services:
       OLLAMA_EMBED_MODEL: "${OLLAMA_EMBED_MODEL:-bge-m3}"
       OLLAMA_LLM_MODEL: "${OLLAMA_LLM_MODEL:-qwen2.5:1.5b-instruct}"
       OLLAMA_TIMEOUT: "${OLLAMA_TIMEOUT:-120}"
+      GUIDE_AI_MAX_CHARS: "${GUIDE_AI_MAX_CHARS:-12000}"
+      GUIDE_AI_SYNTH_MAX_SOURCES: "${GUIDE_AI_SYNTH_MAX_SOURCES:-3}"
+      GUIDE_AI_SYNTH_MAX_CHARS: "${GUIDE_AI_SYNTH_MAX_CHARS:-8000}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

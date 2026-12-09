@@ -718,7 +718,7 @@ async def game_fetch_guide(request: Request, appid: int):
 
 @app.post("/api/achievement/guide/ai")
 async def api_achievement_guide_ai(request: Request):
-    """Step 3 (manual): normalize existing guide text into clear steps via local LLM."""
+    """Step 3 (manual): synthesize one guide from several found sources via local LLM."""
     user = require_user(request)
     if not user:
         return JSONResponse({"error": "Not authenticated"}, status_code=401)
@@ -760,41 +760,76 @@ async def api_achievement_guide_ai(request: Request):
         return JSONResponse({"error": "Achievement not found"}, status_code=404)
     row = dict(row)
 
-    # Prefer full guide text for AI: if we have a source URL, fetch the full page/body
-    # on demand (button press only). This gives the LLM full context even when the
-    # stored fragment was parsed imperfectly.
-    source_text = str(body.get("text") or "").strip()
+    # Manual AI step: by default gather several guides and let the LLM synthesize
+    # one clean guide from them (bounded budget). Falls back to normalizing a
+    # single text if no sources were collected.
     guide_url = (row.get("guide_url") or "").strip()
-    full_text = ""
-    if guide_url:
+    game_name = row.get("game_name") or ""
+    ach_name = row.get("display_name") or api_name
+    ach_desc = row.get("description") or ""
+
+    result = None
+    sources_meta: list[dict] = []
+    use_multi = bool(body.get("multi", True))
+    if use_multi:
         try:
-            from services.guides import fetch_full_guide_text
+            from services.guides import collect_guides_for_ai
             async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
-                full_text = (await fetch_full_guide_text(client, guide_url) or "").strip()
+                gathered = await collect_guides_for_ai(
+                    client,
+                    appid=appid,
+                    game_name=game_name,
+                    achievement_name=ach_name,
+                    achievement_description=ach_desc,
+                    max_sources=config.GUIDE_AI_SYNTH_MAX_SOURCES,
+                    total_chars=config.GUIDE_AI_SYNTH_MAX_CHARS,
+                )
         except Exception:
-            full_text = ""
+            gathered = []
+        if gathered:
+            sources_meta = [
+                {"source": g.get("source") or "", "url": g.get("url") or ""}
+                for g in gathered
+            ]
+            result = await guide_ai.synthesize_guides(
+                game_name=game_name,
+                achievement_name=ach_name,
+                achievement_description=ach_desc,
+                sources=gathered,
+                language=language,
+            )
 
-    if full_text:
-        # Use full fetched guide as primary context; prepend cached fragment only if it
-        # contains info not obviously present (rare), but avoid duplicating huge text.
-        source_text = full_text
-    if not source_text:
-        source_text = (row.get("guide_ru") or "").strip() or (row.get("guide_en") or "").strip()
-    if not source_text:
-        return JSONResponse({"error": "Нет исходного текста гайда. Сначала найдите/напишите гайд, затем нажмите улучшение."}, status_code=400)
+    if result is None:
+        # Fallback: single text (client-provided, full page by URL, or stored).
+        source_text = str(body.get("text") or "").strip()
+        full_text = ""
+        if guide_url:
+            try:
+                from services.guides import fetch_full_guide_text
+                async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
+                    full_text = (await fetch_full_guide_text(client, guide_url) or "").strip()
+            except Exception:
+                full_text = ""
+        if full_text:
+            source_text = full_text
+        if not source_text:
+            source_text = (row.get("guide_ru") or "").strip() or (row.get("guide_en") or "").strip()
+        if not source_text:
+            return JSONResponse({"error": "Нет исходного текста гайда. Сначала найдите/напишите гайд, затем нажмите «Собрать гайд (ИИ)»."}, status_code=400)
 
-    result = await guide_ai.normalize_guide(
-        game_name=row.get("game_name") or "",
-        achievement_name=row.get("display_name") or api_name,
-        achievement_description=row.get("description") or "",
-        guide_text=source_text,
-        source=(row.get("guide_source") or guide_url or ""),
-        language=language,
-    )
+        result = await guide_ai.normalize_guide(
+            game_name=game_name,
+            achievement_name=ach_name,
+            achievement_description=ach_desc,
+            guide_text=source_text,
+            source=(row.get("guide_source") or guide_url or ""),
+            language=language,
+        )
+
     if not result:
         return JSONResponse({"error": "AI не смог обработать гайд (модель недоступна или вернула пустой ответ)."}, status_code=503)
 
-    return JSONResponse({
+    payload = {
         "ok": True,
         "language": language,
         "guide": result.get("guide") or "",
@@ -802,7 +837,13 @@ async def api_achievement_guide_ai(request: Request):
         "model": result.get("model") or "",
         "guide_ru": result.get("guide_ru") or "",
         "guide_en": result.get("guide_en") or "",
-    })
+        "sources": sources_meta,
+    }
+    if result.get("missing"):
+        payload["missing"] = result.get("missing")
+    if result.get("used_sources"):
+        payload["used_sources"] = result.get("used_sources")
+    return JSONResponse(payload)
 
 
 @app.post("/game/{appid}/refresh-dlc")

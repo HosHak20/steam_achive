@@ -813,15 +813,13 @@
     const statusEl = $('#m-ai-guide-status');
     const modelEl = $('#m-ai-guide-model');
 
+    // The model collects several guide sources itself; the currently displayed
+    // text is only a fallback if no sources can be found.
     const sourceText = pickGuideTextForAI(a);
-    if (!sourceText) {
-      toast('Нет исходного текста гайда. Сначала дождитесь поиска или добавьте гайд вручную.', true);
-      return;
-    }
 
-    if (btn) { btn.disabled = true; btn.textContent = '⏳ Улучшаю...'; }
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Собираю...'; }
     if (wrap) wrap.classList.remove('hidden');
-    if (statusEl) statusEl.textContent = 'Локальная модель обрабатывает гайд... (на CPU может занять 10–40 сек)';
+    if (statusEl) statusEl.textContent = 'Ищу несколько гайдов и собираю из них один... (на CPU может занять 10–60 сек)';
     if (textEl) textEl.textContent = '';
     if (modelEl) modelEl.textContent = '';
 
@@ -830,26 +828,34 @@
         appid: window.__GAME__.appid,
         apiName: a.api_name,
         language: currentGuideTab === 'en' ? 'en' : 'ru',
+        multi: true,
         text: sourceText,
       });
       currentAIGuide = r;
       if (textEl) textEl.textContent = r.guide || '(пустой ответ)';
       if (modelEl) modelEl.textContent = r.model ? ('· ' + r.model) : '';
-      if (statusEl) statusEl.textContent = r.short
-        ? ('Готово: ' + r.short)
-        : 'Готово. Проверьте факты и примените вручную.';
+      if (statusEl) {
+        const parts = [];
+        if (r.short) parts.push('Готово: ' + r.short);
+        else parts.push('Готово. Проверьте факты и примените вручную.');
+        if (Array.isArray(r.sources) && r.sources.length) {
+          parts.push('Источников: ' + r.sources.length + '.');
+        }
+        if (r.missing) parts.push('Не хватает: ' + r.missing);
+        statusEl.textContent = parts.join(' ');
+      }
       toast('AI-черновик готов');
     } catch (e) {
-      if (statusEl) statusEl.textContent = 'Ошибка: ' + (e.message || 'не удалось улучшить гайд');
-      toast(e.message || 'Ошибка AI-улучшения', true);
+      if (statusEl) statusEl.textContent = 'Ошибка: ' + (e.message || 'не удалось собрать гайд');
+      toast(e.message || 'Ошибка AI-сборки', true);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '✨ Улучшить гайд (ИИ)'; }
+      if (btn) { btn.disabled = false; btn.textContent = '✨ Собрать гайд (ИИ)'; }
     }
   };
 
   window.applyAIGuide = function applyAIGuide(lang) {
     if (!currentAchievement || !currentAIGuide || !currentAIGuide.guide) {
-      toast('Сначала нажмите «Улучшить гайд (ИИ)»', true);
+      toast('Сначала нажмите «Собрать гайд (ИИ)»', true);
       return;
     }
     const target = lang === 'en' ? 'en' : 'ru';
@@ -870,7 +876,7 @@
 
   window.applyAIGuideAndSave = async function applyAIGuideAndSave() {
     if (!currentAIGuide || !currentAIGuide.guide) {
-      toast('Сначала нажмите «Улучшить гайд (ИИ)»', true);
+      toast('Сначала нажмите «Собрать гайд (ИИ)»', true);
       return;
     }
     const lang = currentGuideTab === 'en' ? 'en' : 'ru';
