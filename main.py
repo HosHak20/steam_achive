@@ -6,6 +6,8 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 
+import httpx
+
 from fastapi import FastAPI, Request, Form
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -758,8 +760,24 @@ async def api_achievement_guide_ai(request: Request):
         return JSONResponse({"error": "Achievement not found"}, status_code=404)
     row = dict(row)
 
-    # Use explicit source text from client if provided, else best available cached guide.
+    # Prefer full guide text for AI: if we have a source URL, fetch the full page/body
+    # on demand (button press only). This gives the LLM full context even when the
+    # stored fragment was parsed imperfectly.
     source_text = str(body.get("text") or "").strip()
+    guide_url = (row.get("guide_url") or "").strip()
+    full_text = ""
+    if guide_url:
+        try:
+            from services.guides import fetch_full_guide_text
+            async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
+                full_text = (await fetch_full_guide_text(client, guide_url) or "").strip()
+        except Exception:
+            full_text = ""
+
+    if full_text:
+        # Use full fetched guide as primary context; prepend cached fragment only if it
+        # contains info not obviously present (rare), but avoid duplicating huge text.
+        source_text = full_text
     if not source_text:
         source_text = (row.get("guide_ru") or "").strip() or (row.get("guide_en") or "").strip()
     if not source_text:
@@ -770,7 +788,7 @@ async def api_achievement_guide_ai(request: Request):
         achievement_name=row.get("display_name") or api_name,
         achievement_description=row.get("description") or "",
         guide_text=source_text,
-        source=(row.get("guide_source") or row.get("guide_url") or ""),
+        source=(row.get("guide_source") or guide_url or ""),
         language=language,
     )
     if not result:

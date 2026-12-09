@@ -188,9 +188,35 @@ async def _fetch_steam_guide_detail(client: httpx.AsyncClient, url: str) -> dict
                     seen.add(clean)
                     screenshots.append(clean)
 
-    result = {"title": title, "body": body[:12000], "screenshots": screenshots[:10], "url": url}
+    result = {"title": title, "body": body[:16000], "screenshots": screenshots[:10], "url": url}
     _guide_detail_cache[url] = (now, result)
     return result
+
+
+async def fetch_full_guide_text(client: httpx.AsyncClient, url: str) -> str:
+    """Fetch full guide text for manual AI normalization.
+
+    Prefer the full page body over the short achievement-specific fragment so the
+    LLM has enough context when the parser picked a wrong/too-narrow section.
+    """
+    u = (url or "").strip()
+    if not u:
+        return ""
+    # Steam community guide detail page (best supported source).
+    if "steamcommunity.com" in u and "/sharedfiles/filedetails/" in u:
+        detail = await _fetch_steam_guide_detail(client, u)
+        if detail and (detail.get("body") or "").strip():
+            return (detail.get("body") or "").strip()[:16000]
+
+    # Generic fallback: fetch page and extract readable text.
+    html = await _fetch_text(client, u)
+    if not html:
+        return ""
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup(["script", "style", "noscript", "nav", "header", "footer", "form"]):
+        tag.decompose()
+    text = _clean(soup.get_text(" ", strip=True))
+    return text[:16000]
 
 
 def _pick_relevant_section(body: str, achievement_name: str) -> str:
@@ -432,12 +458,18 @@ async def find_guide_for_achievement(
             detail = details.get(url)
             if not detail or not detail.get("body"):
                 continue
-            section = _pick_relevant_section(detail["body"], achievement_name)
-            mentions = bool(achievement_name) and achievement_name.lower() in (section or "").lower()
+            full_body = (detail.get("body") or "")[:16000]
+            section = _pick_relevant_section(full_body, achievement_name)
+            mentions = bool(achievement_name) and achievement_name.lower() in (section or full_body).lower()
             source = "Steam Community Guide (official)" if g.get("is_official") else "Steam Community Guide"
+            # Prefer the full guide text for the saved result so manual AI step has
+            # full context (parser may pick a wrong narrow section). The section is
+            # still used for candidate ranking/scoring.
+            body_for_result = full_body or section
             candidates.append({
-                "body": section,
-                "full_body": (detail.get("body") or "")[:12000],
+                "body": body_for_result,
+                "section": section,
+                "full_body": full_body,
                 "url": g["url"],
                 "source": source,
                 "screenshots": detail.get("screenshots") or [],
@@ -480,16 +512,37 @@ async def find_guide_for_achievement(
 
         chosen = None
         if candidates:
+            # Rank using a focused section for Steam candidates (less noisy than full page).
+            ranking_candidates = []
+            for c in candidates:
+                rc = dict(c)
+                if c.get("origin") == "steam":
+                    rc["body"] = (c.get("section") or c.get("body") or "")[:4000]
+                ranking_candidates.append(rc)
+
             ranked = await _rank_candidates(
                 game_name=game_name,
                 achievement_name=achievement_name,
                 achievement_description=achievement_description,
-                candidates=candidates,
+                candidates=ranking_candidates,
             )
 
+            # Map ranking back to original candidates (which may carry full_body).
+            by_key = {(c.get("url"), c.get("source"), (c.get("full_body") or c.get("body") or "")[:120]): c for c in candidates}
+            ranked_full: list[dict] = []
+            for c in ranked:
+                orig = by_key.get((c.get("url"), c.get("source"), (c.get("full_body") or c.get("body") or "")[:120]))
+                if orig:
+                    merged = dict(orig)
+                    merged["ai_score"] = c.get("ai_score")
+                    merged["heuristic_score"] = c.get("heuristic_score")
+                    ranked_full.append(merged)
+                else:
+                    ranked_full.append(c)
+
             # Prefer candidates that actually mention the achievement name.
-            mentioned = [c for c in ranked if c.get("mentions_name")]
-            pool = mentioned if mentioned else ranked
+            mentioned = [c for c in ranked_full if c.get("mentions_name")]
+            pool = mentioned if mentioned else ranked_full
             best = pool[0] if pool else None
 
             # Guard against obvious junk when we only have weak non-mention matches.
@@ -508,8 +561,11 @@ async def find_guide_for_achievement(
 
         if chosen:
             body = (chosen.get("body") or "").strip()
+            # For Steam guides we prefer full page text for AI context; keep a
+            # readable cap to avoid huge DB/UI payloads.
+            max_len = 12000 if chosen.get("origin") == "steam" else 4000
             if body:
-                result["guide_en"] = body[:4000]
+                result["guide_en"] = body[:max_len]
                 result["source"] = chosen.get("source") or ""
                 result["url"] = chosen.get("url") or ""
                 result["screenshots"] = list(chosen.get("screenshots") or [])[:8]
@@ -520,7 +576,7 @@ async def find_guide_for_achievement(
                 )
                 # If the source is already Russian, mirror it to the RU tab.
                 if re.search(r"[А-Яа-яЁё]", body):
-                    result["guide_ru"] = body[:4000]
+                    result["guide_ru"] = body[:max_len]
 
         if result["status"] != "ok":
             result["reason"] = "; ".join(dict.fromkeys(reasons)) or "совпадений не найдено"
