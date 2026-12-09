@@ -27,11 +27,11 @@ GUIDE_CACHE_DAYS = int(os.getenv("GUIDE_CACHE_DAYS", "7"))
 STORE_CACHE_DAYS = int(os.getenv("STORE_CACHE_DAYS", "3"))
 HLTB_CACHE_DAYS = int(os.getenv("HLTB_CACHE_DAYS", "30"))
 
-# How many games get their guides refreshed during one full/library sync.
-# Guide scraping is slow and hits third-party sites, so we spread it over runs.
-GUIDE_SYNC_MAX_GAMES = int(os.getenv("GUIDE_SYNC_MAX_GAMES", "3"))
 # Safety cap for achievements processed per game when refreshing guides.
 GUIDE_MAX_ACHIEVEMENTS_PER_GAME = int(os.getenv("GUIDE_MAX_ACHIEVEMENTS_PER_GAME", "80"))
+# After an on-demand search finds nothing, wait this many hours before trying
+# again automatically. "Повторить поиск" bypasses it.
+GUIDE_RETRY_HOURS = float(os.getenv("GUIDE_RETRY_HOURS", "6"))
 
 STEAM_API_BASE = "https://api.steampowered.com"
 STEAM_STORE_BASE = "https://store.steampowered.com"

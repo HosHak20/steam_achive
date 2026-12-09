@@ -15,7 +15,7 @@ from db import init_db, get_conn
 from utils import now_iso, safe_json_loads, slug_token, sanitize_filename
 from services import steam as steam_svc
 from services import dlc as dlc_svc
-from services.sync import sync_user, get_sync_status, refresh_guides_for_game
+from services.sync import sync_user, get_sync_status, refresh_guides_for_game, fetch_guide_for_achievement
 
 app = FastAPI(title="Steam Achievement Tracker")
 app.add_middleware(SessionMiddleware, secret_key=config.SECRET_KEY, max_age=60 * 60 * 24 * 30, same_site="lax")
@@ -445,7 +445,8 @@ def game_page(request: Request, appid: int):
         ach_rows = conn.execute(
             """
             SELECT a.*, m.guide_ru, m.guide_en, m.guide_source, m.guide_url, m.lifehacks_json,
-                   m.guide_cached_at, m.checklist_json, m.guide_screenshots_json
+                   m.guide_cached_at, m.checklist_json, m.guide_screenshots_json,
+                   m.guide_status, m.guide_reason, m.guide_checked_at
             FROM achievements a
             LEFT JOIN achievement_meta m ON m.user_id=a.user_id AND m.appid=a.appid AND m.api_name=a.api_name
             WHERE a.user_id=? AND a.appid=?
@@ -520,6 +521,8 @@ def game_page(request: Request, appid: int):
             "guide_en": a.get("guide_en") or "",
             "guide_source": a.get("guide_source") or "",
             "guide_url": a.get("guide_url") or "",
+            "guide_status": a.get("guide_status") or "",
+            "guide_reason": a.get("guide_reason") or "",
             "guide_screenshots": a.get("guide_screenshots") or [],
             "lifehacks": a.get("lifehacks") or [],
             "checklist": a.get("checklist") or [],
@@ -618,12 +621,38 @@ async def game_refresh_guides(request: Request, appid: int):
     if not user:
         return JSONResponse({"error": "Not authenticated"}, status_code=401)
     try:
-        # Manual per-game refresh is explicit user action, so bypass the cache
-        # interval; automatic sync still honours GUIDE_CACHE_DAYS.
+        # Explicit user action: refresh every achievement of this game at once,
+        # bypassing the GUIDE_CACHE_DAYS interval.
         result = await refresh_guides_for_game(user["id"], appid, force=True)
         return JSONResponse({"ok": True, **result})
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.post("/game/{appid}/guide")
+async def game_fetch_guide(request: Request, appid: int):
+    """On-demand guide lookup for a single achievement (opened in the modal)."""
+    user = require_user(request)
+    if not user:
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    api_name = str(body.get("apiName") or "").strip()
+    if not api_name:
+        return JSONResponse({"error": "apiName required"}, status_code=400)
+    try:
+        result = await fetch_guide_for_achievement(
+            user["id"], appid, api_name, force=bool(body.get("force"))
+        )
+        return JSONResponse({"ok": True, **result})
+    except Exception as e:
+        return JSONResponse({
+            "ok": False, "status": "error", "reason": f"ошибка поиска ({e.__class__.__name__})"
+        })
 
 
 @app.post("/game/{appid}/refresh-dlc")

@@ -38,6 +38,12 @@ def _migrate(conn):
         conn.execute("ALTER TABLE achievement_meta ADD COLUMN guide_screenshots_json TEXT")
     if meta_cols and "guide_manual" not in meta_cols:
         conn.execute("ALTER TABLE achievement_meta ADD COLUMN guide_manual INTEGER NOT NULL DEFAULT 0")
+    if meta_cols and "guide_status" not in meta_cols:
+        conn.execute("ALTER TABLE achievement_meta ADD COLUMN guide_status TEXT")
+    if meta_cols and "guide_reason" not in meta_cols:
+        conn.execute("ALTER TABLE achievement_meta ADD COLUMN guide_reason TEXT")
+    if meta_cols and "guide_checked_at" not in meta_cols:
+        conn.execute("ALTER TABLE achievement_meta ADD COLUMN guide_checked_at TEXT")
 
     game_cols = _table_columns(conn, "games")
     if game_cols and "store_price" not in game_cols:
@@ -121,6 +127,9 @@ def init_db():
             checklist_json TEXT,
             guide_screenshots_json TEXT,
             guide_manual INTEGER NOT NULL DEFAULT 0,
+            guide_status TEXT,
+            guide_reason TEXT,
+            guide_checked_at TEXT,
             updated_at TEXT NOT NULL DEFAULT (datetime('now')),
             PRIMARY KEY (user_id, appid, api_name),
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE

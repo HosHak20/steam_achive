@@ -151,7 +151,7 @@
   <div class="panel-header">
     <div>
       <h2>Достижения</h2>
-      <p class="muted">Нажмите на достижение, чтобы открыть карточку: гайд (RU/EN), лайфхаки, чек-лист, скриншоты.</p>
+      <p class="muted">Нажмите на достижение, чтобы открыть карточку: гайд (RU/EN), лайфхаки, чек-лист, скриншоты. Гайд ищется автоматически при открытии карточки.</p>
     </div>
     <div class="ach-controls">
       <label class="filter check"><input type="checkbox" id="filter-remaining" onchange="applyAchFilter()"> <span>Только оставшиеся</span></label>
@@ -186,7 +186,7 @@
           <div class="ach-badges">
             {% if a.unachievable %}<span class="badge badge-red">Недостижимо</span>{% endif %}
             {% if a.hidden %}<span class="badge badge-dim">Скрытое</span>{% endif %}
-            {% if hasGuide %}<span class="badge badge-green">Гайд</span>{% else %}<span class="badge badge-dim">Нет гайда</span>{% endif %}
+            {% if hasGuide %}<span class="badge badge-green">Гайд</span>{% else %}<span class="badge badge-dim"{% if a.guide_reason %} title="{{ a.guide_reason }}"{% endif %}>Нет гайда</span>{% endif %}
             {% if hasHacks %}<span class="badge badge-amber">Лайфхаки</span>{% endif %}
             {% if a.dlc_names %}
               <span class="badge badge-purple">DLC: {{ a.dlc_names[0].name }}{% if a.dlc_names|length > 1 %} +{{ a.dlc_names|length - 1 }}{% endif %}</span>

@@ -244,6 +244,7 @@ select.input { cursor: pointer; }
 .tab { background: transparent; border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; border-radius: 7px; cursor: pointer; font-weight: 600; font-size: 12px; }
 .tab.active { background: #1a3a52; color: #dff1ff; border-color: #356b93; }
 .guide-box { background: #0d151e; border: 1px solid var(--border); border-radius: 10px; padding: 14px; color: #d7e4f0; line-height: 1.7; white-space: pre-wrap; min-height: 56px; }
+.guide-box.guide-loading { font-style: italic; opacity: .75; }
 
 /* Manual edit */
 .manual-edit { margin-top: 10px; }

@@ -355,6 +355,12 @@
     renderChecklist(a.checklist || []);
     renderScreenshots(a);
 
+    // Guides are searched on demand: when the card is opened and no guide is
+    // cached yet. Reopening uses the cached result (or the stored reason).
+    if (!hasGuide(a) && !a._guideLoading && !a._guideFetched) {
+      fetchGuide(a, false);
+    }
+
     const shareEl = $('#m-share-link');
     if (shareEl) shareEl.textContent = '';
 
@@ -427,32 +433,56 @@
     el.innerHTML = 'Связанный DLC: ' + parts.join(', ');
   }
 
+  function hasGuide(a) {
+    return !!((a.guide_ru || '').trim() || (a.guide_en || '').trim() || (a.guide_url || '').trim());
+  }
+
+  function guideReasonText(a) {
+    if (a._guideLoading) {
+      return { ru: 'Ищем гайды…', en: 'Searching for guides…' };
+    }
+    const reason = (a.guide_reason || '').trim();
+    return {
+      ru: reason ? ('Гайд не найден: ' + reason) : 'Гайд не найден. Можно добавить вручную ниже.',
+      en: reason ? ('No guide found: ' + reason) : 'No guide found. You can add one manually below.',
+    };
+  }
+
   function renderGuide(a) {
     const ru = (a.guide_ru || '').trim();
     const en = (a.guide_en || '').trim();
     const ruEl = $('#m-guide-ru');
     const enEl = $('#m-guide-en');
+    const empty = guideReasonText(a);
     if (ruEl) {
-      ruEl.textContent = ru || (en
-        ? 'Русская версия не найдена. Переключитесь на EN или добавьте перевод вручную ниже.'
-        : 'Гайд не найден. Можно добавить вручную ниже.');
+      ruEl.classList.toggle('guide-loading', !!a._guideLoading);
+      ruEl.textContent = ru || (a._guideLoading
+        ? empty.ru
+        : (en ? 'Русская версия не найдена. Переключитесь на EN или добавьте перевод вручную ниже.' : empty.ru));
     }
     if (enEl) {
-      enEl.textContent = en || (ru
-        ? 'English version not found. Switch to RU or add it manually below.'
-        : 'No guide found. You can add one manually below.');
+      enEl.classList.toggle('guide-loading', !!a._guideLoading);
+      enEl.textContent = en || (a._guideLoading
+        ? empty.en
+        : (ru ? 'English version not found. Switch to RU or add it manually below.' : empty.en));
     }
 
     const srcEl = $('#m-guide-source');
     if (srcEl) {
-      if (a.guide_url) {
+      if (a._guideLoading) {
+        srcEl.textContent = 'Ищем гайды…';
+      } else if (a.guide_url) {
         srcEl.innerHTML = 'Источник: ' + escapeHtml(a.guide_source || 'link') +
           ' — <a href="' + escapeAttr(a.guide_url) + '" target="_blank" rel="noopener">' +
           escapeHtml(a.guide_url) + '</a>';
       } else if (a.guide_source) {
         srcEl.textContent = 'Источник: ' + a.guide_source;
+      } else if (a.guide_status === 'manual') {
+        srcEl.textContent = 'Гайд заполнен вручную.';
       } else {
-        srcEl.textContent = 'Источник: не найден (можно заполнить вручную).';
+        const reason = (a.guide_reason || '').trim();
+        srcEl.innerHTML = (reason ? 'Гайд не найден: ' + escapeHtml(reason) : 'Источник: не найден.') +
+          ' <button class="btn btn-ghost btn-small" onclick="retryGuide()">Повторить поиск</button>';
       }
     }
 
@@ -463,6 +493,47 @@
 
     switchGuideTab(ru ? 'ru' : (en ? 'en' : 'ru'));
   }
+
+  async function fetchGuide(a, force) {
+    if (!a || a._guideLoading) return;
+    a._guideLoading = true;
+    a._guideFetched = true;
+    if (currentAchievement === a) renderGuide(a);
+    const appid = (window.__GAME__ || {}).appid;
+    if (!appid) {
+      a._guideLoading = false;
+      return;
+    }
+    try {
+      const r = await postJSON('/game/' + appid + '/guide', {
+        apiName: a.api_name,
+        force: !!force,
+      });
+      a._guideLoading = false;
+      a.guide_ru = r.guide_ru || a.guide_ru || '';
+      a.guide_en = r.guide_en || a.guide_en || '';
+      a.guide_source = r.guide_source || a.guide_source || '';
+      a.guide_url = r.guide_url || a.guide_url || '';
+      a.guide_status = r.status || '';
+      a.guide_reason = r.reason || '';
+      if (Array.isArray(r.lifehacks)) a.lifehacks = r.lifehacks;
+      if (Array.isArray(r.screenshots) && r.screenshots.length) a.guide_screenshots = r.screenshots;
+      if (currentAchievement === a) {
+        renderGuide(a);
+        renderLifehacks(a.lifehacks || []);
+        renderScreenshots(a);
+      }
+    } catch (e) {
+      a._guideLoading = false;
+      a.guide_status = 'error';
+      a.guide_reason = e.message || 'сетевая ошибка';
+      if (currentAchievement === a) renderGuide(a);
+    }
+  }
+
+  window.retryGuide = function retryGuide() {
+    if (currentAchievement) fetchGuide(currentAchievement, true);
+  };
 
   window.switchGuideTab = function switchGuideTab(tab) {
     currentGuideTab = tab === 'en' ? 'en' : 'ru';

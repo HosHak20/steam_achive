@@ -519,13 +519,9 @@ async def _run_sync(user_id: int, user: dict, full: bool):
 
             conn.commit()
 
-            # Guides + lifehacks are refreshed together with the data, but
-            # each game is cached for GUIDE_CACHE_DAYS. To avoid hammering
-            # third-party sites we process a limited number of games per run.
-            try:
-                await _refresh_stale_guides(user_id, conn)
-            except Exception as e:
-                _set_status(user_id, message=f"Guides skipped: {e}")
+            # Guides are fetched on demand when an achievement card is opened
+            # (see fetch_guide_for_achievement), so a library sync stays fast
+            # and never silently caches "no guide" for an entire game.
 
             # Snapshot
             _set_status(user_id, phase="snapshot", message="Saving progress snapshot...")
@@ -540,47 +536,27 @@ async def _run_sync(user_id: int, user: dict, full: bool):
         conn.close()
 
 
-async def _refresh_stale_guides(user_id: int, conn):
-    """Refresh guides for games whose cache is older than GUIDE_CACHE_DAYS."""
-    rows = conn.execute(
-        """
-        SELECT g.appid, g.name, g.playtime_forever, g.unlocked_achievements, g.total_achievements,
-               MAX(m.guide_cached_at) AS last_cached
-        FROM games g
-        LEFT JOIN achievement_meta m
-          ON m.user_id=g.user_id AND m.appid=g.appid
-        WHERE g.user_id=? AND g.is_wishlist=0 AND g.has_achievements=1
-        GROUP BY g.appid, g.name, g.playtime_forever, g.unlocked_achievements, g.total_achievements
-        """,
-        (user_id,),
-    ).fetchall()
+def _merge_lifehacks(existing_json, new_hacks: list) -> list[dict]:
+    """Keep user-added lifehacks, then append the freshly found automatic ones.
 
-    stale = []
-    for r in rows:
-        last = r["last_cached"]
-        if days_since(last) > config.GUIDE_CACHE_DAYS:
-            # Prefer unfinished games and games with more playtime.
-            unfinished = int(r["total_achievements"] or 0) > int(r["unlocked_achievements"] or 0)
-            stale.append((0 if unfinished else 1, -int(r["playtime_forever"] or 0), dict(r)))
-    stale.sort(key=lambda x: (x[0], x[1]))
-    limit = max(0, config.GUIDE_SYNC_MAX_GAMES)
-    stale = stale[:limit]
-    if not stale:
-        return
-
-    for idx, (_, _, r) in enumerate(stale, start=1):
-        _set_status(
-            user_id, phase="guides",
-            message=f"Refreshing guides ({idx}/{len(stale)}): {r['name']}",
-            progress=int((idx - 1) / len(stale) * 100),
-            total=len(stale), done=idx - 1,
-        )
-        try:
-            await refresh_guides_for_game(user_id, int(r["appid"]), force=False)
-        except Exception:
-            pass
-        _set_status(user_id, done=idx, progress=int(idx / len(stale) * 100))
-    _set_status(user_id, message=f"Guides refreshed for {len(stale)} game(s).")
+    When the source returns nothing we keep whatever was already cached instead
+    of wiping it.
+    """
+    existing = [h for h in safe_json_loads(existing_json, []) if isinstance(h, dict)]
+    manual = [h for h in existing if h.get("manual") and (h.get("text") or "").strip()]
+    if not new_hacks:
+        return existing
+    merged = list(manual)
+    seen = {(h.get("text") or "").strip().lower() for h in manual}
+    for h in new_hacks:
+        if not isinstance(h, dict):
+            continue
+        key = (h.get("text") or "").strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        merged.append(h)
+    return merged
 
 
 async def _cache_guide_screenshots(client: httpx.AsyncClient, appid: int, urls: list) -> list[str]:
@@ -617,6 +593,57 @@ async def _cache_guide_screenshots(client: httpx.AsyncClient, appid: int, urls: 
     return out
 
 
+_GUIDE_UPSERT = """
+    INSERT INTO achievement_meta (
+        user_id, appid, api_name, guide_ru, guide_en, guide_source, guide_url,
+        lifehacks_json, guide_screenshots_json, guide_cached_at,
+        guide_status, guide_reason, guide_checked_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id, appid, api_name) DO UPDATE SET
+        guide_ru=CASE WHEN excluded.guide_ru != '' THEN excluded.guide_ru ELSE achievement_meta.guide_ru END,
+        guide_en=CASE WHEN excluded.guide_en != '' THEN excluded.guide_en ELSE achievement_meta.guide_en END,
+        guide_source=CASE WHEN excluded.guide_source != '' THEN excluded.guide_source ELSE achievement_meta.guide_source END,
+        guide_url=CASE WHEN excluded.guide_url != '' THEN excluded.guide_url ELSE achievement_meta.guide_url END,
+        lifehacks_json=excluded.lifehacks_json,
+        guide_screenshots_json=CASE WHEN excluded.guide_screenshots_json != '[]' THEN excluded.guide_screenshots_json ELSE achievement_meta.guide_screenshots_json END,
+        guide_cached_at=COALESCE(excluded.guide_cached_at, achievement_meta.guide_cached_at),
+        guide_status=excluded.guide_status,
+        guide_reason=excluded.guide_reason,
+        guide_checked_at=excluded.guide_checked_at,
+        updated_at=excluded.updated_at
+"""
+
+
+def _save_guide_result(conn, user_id: int, appid: int, api_name: str,
+                       res: dict, shots: list, existing_lifehacks_json) -> dict:
+    """Persist a search result. Only a real guide refreshes guide_cached_at;
+    "not found" keeps the old cache but records the reason and check time."""
+    ok = res.get("status") == "ok" and bool(
+        (res.get("guide_ru") or "").strip()
+        or (res.get("guide_en") or "").strip()
+        or (res.get("url") or "").strip()
+    )
+    merged = _merge_lifehacks(existing_lifehacks_json, res.get("lifehacks") or [])
+    status = "ok" if ok else (res.get("status") or "not_found")
+    reason = "" if ok else (res.get("reason") or "Гайд не найден.")
+    now = now_iso()
+    conn.execute(_GUIDE_UPSERT, (
+        user_id, appid, api_name,
+        (res.get("guide_ru") or "").strip(),
+        (res.get("guide_en") or "").strip(),
+        (res.get("source") or "").strip(),
+        (res.get("url") or "").strip(),
+        json.dumps(merged, ensure_ascii=False),
+        json.dumps(shots, ensure_ascii=False),
+        now if ok else None,
+        status,
+        reason,
+        now,
+        now,
+    ))
+    return {"ok": ok, "status": status, "reason": reason, "lifehacks": merged}
+
+
 async def refresh_guides_for_game(user_id: int, appid: int, force: bool = False) -> dict:
     user = _get_user(user_id)
     if not user:
@@ -628,7 +655,8 @@ async def refresh_guides_for_game(user_id: int, appid: int, force: bool = False)
             raise ValueError("Game not found")
         game = dict(game)
         achs = conn.execute("""
-            SELECT a.api_name, a.display_name, a.description, a.achieved, m.guide_cached_at, m.guide_manual, m.lifehacks_json
+            SELECT a.api_name, a.display_name, a.description, a.achieved,
+                   m.guide_cached_at, m.guide_manual, m.lifehacks_json
             FROM achievements a
             LEFT JOIN achievement_meta m ON m.user_id=a.user_id AND m.appid=a.appid AND m.api_name=a.api_name
             WHERE a.user_id=? AND a.appid=?
@@ -642,12 +670,10 @@ async def refresh_guides_for_game(user_id: int, appid: int, force: bool = False)
                 if processed >= config.GUIDE_MAX_ACHIEVEMENTS_PER_GAME:
                     break
                 a = dict(row)
-                # Never overwrite a guide the user edited by hand. Touch the
-                # cache timestamp so fully-manual games don't keep occupying a
-                # limited guide-refresh slot on every sync.
+                # Never overwrite a guide the user edited by hand.
                 if a.get("guide_manual"):
                     conn.execute(
-                        "UPDATE achievement_meta SET guide_cached_at=?, updated_at=? WHERE user_id=? AND appid=? AND api_name=?",
+                        "UPDATE achievement_meta SET guide_checked_at=?, updated_at=? WHERE user_id=? AND appid=? AND api_name=?",
                         (now_iso(), now_iso(), user_id, appid, a["api_name"]),
                     )
                     conn.commit()
@@ -666,58 +692,110 @@ async def refresh_guides_for_game(user_id: int, appid: int, force: bool = False)
                         cache=guide_cache,
                     )
                     shots = await _cache_guide_screenshots(client, appid, res.get("screenshots") or [])
-                    # Keep lifehacks the user added manually while refreshing the
-                    # automatic ones. Manual entries are flagged with manual=True.
-                    existing_hacks = safe_json_loads(a.get("lifehacks_json"), [])
-                    manual_hacks = [
-                        h for h in existing_hacks
-                        if isinstance(h, dict) and h.get("manual") and (h.get("text") or "").strip()
-                    ]
-                    merged_hacks = list(manual_hacks)
-                    seen_hack = {(h.get("text") or "").strip().lower() for h in manual_hacks}
-                    new_hacks = [h for h in (res.get("lifehacks") or []) if isinstance(h, dict)]
-                    for h in new_hacks:
-                        key = (h.get("text") or "").strip().lower()
-                        if not key or key in seen_hack:
-                            continue
-                        seen_hack.add(key)
-                        merged_hacks.append(h)
-                    if not new_hacks:
-                        # Guide source returned nothing (offline / no match): keep
-                        # whatever we already had instead of wiping the cache.
-                        merged_hacks = [h for h in existing_hacks if isinstance(h, dict)]
-                    conn.execute("""
-                        INSERT INTO achievement_meta (user_id, appid, api_name, guide_ru, guide_en, guide_source, guide_url,
-                            lifehacks_json, guide_screenshots_json, guide_cached_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(user_id, appid, api_name) DO UPDATE SET
-                            guide_ru=CASE WHEN excluded.guide_ru != '' THEN excluded.guide_ru ELSE achievement_meta.guide_ru END,
-                            guide_en=CASE WHEN excluded.guide_en != '' THEN excluded.guide_en ELSE achievement_meta.guide_en END,
-                            guide_source=CASE WHEN excluded.guide_source != '' THEN excluded.guide_source ELSE achievement_meta.guide_source END,
-                            guide_url=CASE WHEN excluded.guide_url != '' THEN excluded.guide_url ELSE achievement_meta.guide_url END,
-                            lifehacks_json=excluded.lifehacks_json,
-                            guide_screenshots_json=CASE WHEN excluded.guide_screenshots_json != '[]' THEN excluded.guide_screenshots_json ELSE achievement_meta.guide_screenshots_json END,
-                            guide_cached_at=excluded.guide_cached_at,
-                            updated_at=excluded.updated_at
-                    """, (
-                        user_id, appid, a["api_name"],
-                        res.get("guide_ru") or "",
-                        res.get("guide_en") or "",
-                        res.get("source") or "",
-                        res.get("url") or "",
-                        json.dumps(merged_hacks, ensure_ascii=False),
-                        json.dumps(shots, ensure_ascii=False),
-                        now_iso(), now_iso()
-                    ))
-                    updated += 1
+                    saved = _save_guide_result(
+                        conn, user_id, appid, a["api_name"], res, shots, a.get("lifehacks_json")
+                    )
+                    if saved["ok"]:
+                        updated += 1
                 except Exception:
                     conn.execute("""
-                        INSERT INTO achievement_meta (user_id, appid, api_name, guide_cached_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT(user_id, appid, api_name) DO UPDATE SET guide_cached_at=excluded.guide_cached_at, updated_at=excluded.updated_at
-                    """, (user_id, appid, a["api_name"], now_iso(), now_iso()))
+                        INSERT INTO achievement_meta (user_id, appid, api_name, guide_status, guide_reason, guide_checked_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(user_id, appid, api_name) DO UPDATE SET
+                            guide_status=excluded.guide_status,
+                            guide_reason=excluded.guide_reason,
+                            guide_checked_at=excluded.guide_checked_at,
+                            updated_at=excluded.updated_at
+                    """, (user_id, appid, a["api_name"], "error", "внутренняя ошибка поиска", now_iso(), now_iso()))
                 conn.commit()
                 await asyncio.sleep(0.15)
         return {"updated": updated, "total": len(achs), "processed": processed}
+    finally:
+        conn.close()
+
+
+async def fetch_guide_for_achievement(user_id: int, appid: int, api_name: str, force: bool = False) -> dict:
+    """On-demand guide lookup for one achievement (opened in the UI).
+
+    Returns a cached guide when present. Otherwise searches the web once and
+    reports a human-readable reason if nothing was found. Repeated failures are
+    throttled by GUIDE_RETRY_HOURS; ``force=True`` (the retry button) bypasses it.
+    """
+    conn = get_conn()
+    try:
+        game = conn.execute(
+            "SELECT * FROM games WHERE user_id=? AND appid=? AND is_wishlist=0",
+            (user_id, appid),
+        ).fetchone()
+        if not game:
+            return {"status": "error", "reason": "Игра не найдена в библиотеке."}
+        game = dict(game)
+
+        row = conn.execute("""
+            SELECT a.api_name, a.display_name, a.description,
+                   m.guide_manual, m.guide_ru, m.guide_en, m.guide_source, m.guide_url,
+                   m.lifehacks_json, m.guide_screenshots_json, m.guide_cached_at,
+                   m.guide_status, m.guide_reason, m.guide_checked_at
+            FROM achievements a
+            LEFT JOIN achievement_meta m
+              ON m.user_id=a.user_id AND m.appid=a.appid AND m.api_name=a.api_name
+            WHERE a.user_id=? AND a.appid=? AND a.api_name=?
+        """, (user_id, appid, api_name)).fetchone()
+        if not row:
+            return {"status": "error", "reason": "Достижение не найдено."}
+        row = dict(row)
+
+        has_guide = bool((row.get("guide_ru") or "").strip()
+                         or (row.get("guide_en") or "").strip()
+                         or (row.get("guide_url") or "").strip())
+        cached = {
+            "status": "ok" if has_guide else (row.get("guide_status") or "not_found"),
+            "reason": "" if has_guide else (row.get("guide_reason") or ""),
+            "guide_ru": row.get("guide_ru") or "",
+            "guide_en": row.get("guide_en") or "",
+            "guide_source": row.get("guide_source") or "",
+            "guide_url": row.get("guide_url") or "",
+            "lifehacks": safe_json_loads(row.get("lifehacks_json"), []),
+            "screenshots": safe_json_loads(row.get("guide_screenshots_json"), []),
+        }
+
+        if row.get("guide_manual"):
+            cached["status"] = "manual"
+            cached["reason"] = "Гайд заполнен вручную."
+            return cached
+        if has_guide and not force:
+            return cached
+
+        checked_at = row.get("guide_checked_at")
+        if (not force and not has_guide and checked_at
+                and days_since(checked_at) * 24.0 < config.GUIDE_RETRY_HOURS):
+            cached["status"] = row.get("guide_status") or "not_found"
+            cached["reason"] = row.get("guide_reason") or "Гайд не найден."
+            return cached
+
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            res = await guides.find_guide_for_achievement(
+                client,
+                appid=appid,
+                game_name=game["name"],
+                achievement_name=row.get("display_name") or api_name,
+                achievement_description=row.get("description") or "",
+            )
+            shots = await _cache_guide_screenshots(client, appid, res.get("screenshots") or [])
+
+        saved = _save_guide_result(
+            conn, user_id, appid, api_name, res, shots, row.get("lifehacks_json")
+        )
+        conn.commit()
+        return {
+            "status": saved["status"],
+            "reason": saved["reason"],
+            "guide_ru": res.get("guide_ru") or (row.get("guide_ru") or ""),
+            "guide_en": res.get("guide_en") or (row.get("guide_en") or ""),
+            "guide_source": res.get("source") or (row.get("guide_source") or ""),
+            "guide_url": res.get("url") or (row.get("guide_url") or ""),
+            "lifehacks": saved["lifehacks"],
+            "screenshots": shots if shots else safe_json_loads(row.get("guide_screenshots_json"), []),
+        }
     finally:
         conn.close()

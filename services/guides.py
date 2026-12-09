@@ -10,6 +10,7 @@ text manually (it is persisted in SQLite).
 from __future__ import annotations
 
 import re
+import time
 from datetime import datetime, timezone
 from urllib.parse import quote_plus
 
@@ -17,6 +18,14 @@ from bs4 import BeautifulSoup
 import httpx
 
 import config
+
+# Short in-process caches so opening several achievements of one game does not
+# re-download the same listing/detail pages. Only the guide listing caches
+# failures (briefly); details are cached only when fetched successfully.
+_GUIDES_LIST_TTL = 300.0
+_GUIDE_DETAIL_TTL = 1800.0
+_guides_cache: dict[int, tuple[float, list[dict], str]] = {}
+_guide_detail_cache: dict[str, tuple[float, dict | None]] = {}
 
 _HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SteamAchievementTracker/1.0",
@@ -30,13 +39,19 @@ def _clean(s: str | None) -> str:
 
 
 async def _fetch_text(client: httpx.AsyncClient, url: str) -> str | None:
+    text, _ = await _fetch_with_reason(client, url)
+    return text
+
+
+async def _fetch_with_reason(client: httpx.AsyncClient, url: str) -> tuple[str | None, str]:
+    """Fetch a page and return ``(html, human-readable error reason)``."""
     try:
         r = await client.get(url, headers=_HTTP_HEADERS, timeout=20.0, follow_redirects=True)
-        if r.status_code != 200:
-            return None
-        return r.text
-    except Exception:
-        return None
+    except Exception as e:
+        return None, f"сетевая ошибка ({e.__class__.__name__})"
+    if r.status_code != 200:
+        return None, f"HTTP {r.status_code}"
+    return r.text, ""
 
 
 def _extract_lifehacks(text: str, source: str, url: str) -> list[dict]:
@@ -76,14 +91,19 @@ def _extract_lifehacks(text: str, source: str, url: str) -> list[dict]:
     return hacks
 
 
-async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> list[dict]:
+async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> tuple[list[dict], str]:
+    now = time.monotonic()
+    cached = _guides_cache.get(appid)
+    if cached and now - cached[0] < _GUIDES_LIST_TTL:
+        return cached[1], cached[2]
+
     url = (
         f"{config.STEAM_COMMUNITY_BASE}/app/{appid}/guides/"
         "?browsefilter=toprated&requiredtags%5B%5D=Achievements"
     )
-    html = await _fetch_text(client, url)
+    html, err = await _fetch_with_reason(client, url)
     if not html:
-        return []
+        return [], f"не удалось загрузить список гайдов Steam ({err or 'пустой ответ'})"
     soup = BeautifulSoup(html, "lxml")
     guides: list[dict] = []
     seen: set[str] = set()
@@ -111,10 +131,19 @@ async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> list[di
         is_official = bool(re.search(r"official", title, re.IGNORECASE))
         guides.append({"title": title, "url": href, "is_official": is_official})
     guides.sort(key=lambda g: (0 if g["is_official"] else 1))
-    return guides[:5]
+    if not guides:
+        return [], "на Steam нет гайдов по этому достижению"
+    result = (guides[:5], "")
+    _guides_cache[appid] = (now, *result)
+    return result
 
 
 async def _fetch_steam_guide_detail(client: httpx.AsyncClient, url: str) -> dict | None:
+    now = time.monotonic()
+    cached = _guide_detail_cache.get(url)
+    if cached and now - cached[0] < _GUIDE_DETAIL_TTL:
+        return cached[1]
+
     html = await _fetch_text(client, url)
     if not html:
         return None
@@ -149,7 +178,9 @@ async def _fetch_steam_guide_detail(client: httpx.AsyncClient, url: str) -> dict
                     seen.add(clean)
                     screenshots.append(clean)
 
-    return {"title": title, "body": body[:12000], "screenshots": screenshots[:10], "url": url}
+    result = {"title": title, "body": body[:12000], "screenshots": screenshots[:10], "url": url}
+    _guide_detail_cache[url] = (now, result)
+    return result
 
 
 def _pick_relevant_section(body: str, achievement_name: str) -> str:
@@ -170,15 +201,15 @@ def _pick_relevant_section(body: str, achievement_name: str) -> str:
 
 async def _search_steamhunters(
     client: httpx.AsyncClient, appid: int, achievement_name: str
-) -> dict | None:
+) -> tuple[dict | None, str]:
     url = f"https://steamhunters.com/apps/{appid}/achievements"
-    html = await _fetch_text(client, url)
+    html, err = await _fetch_with_reason(client, url)
     if not html:
-        return None
+        return None, f"SteamHunters недоступен ({err or 'пустой ответ'})"
     soup = BeautifulSoup(html, "lxml")
     needle = (achievement_name or "").lower()
     if not needle:
-        return None
+        return None, ""
     found = ""
     for el in soup.find_all(["div", "li", "section", "article", "p", "span"]):
         txt = _clean(el.get_text(" ", strip=True))
@@ -188,23 +219,23 @@ async def _search_steamhunters(
             if not found or len(txt) < len(found):
                 found = txt
     if not found:
-        return None
-    return {"body": found[:1800], "url": url, "source": "SteamHunters", "screenshots": []}
+        return None, "на SteamHunters совпадений нет"
+    return {"body": found[:1800], "url": url, "source": "SteamHunters", "screenshots": []}, ""
 
 
 async def _search_truesteamachievements(
     client: httpx.AsyncClient, game_name: str, achievement_name: str
-) -> dict | None:
+) -> tuple[dict | None, str]:
     if not game_name:
-        return None
+        return None, ""
     try:
         search_url = (
             "https://truesteamachievements.com/searchresults.aspx?search="
             + quote_plus(game_name)
         )
-        html = await _fetch_text(client, search_url)
+        html, err = await _fetch_with_reason(client, search_url)
         if not html:
-            return None
+            return None, f"TrueSteamAchievements недоступен ({err or 'пустой ответ'})"
         soup = BeautifulSoup(html, "lxml")
         game_url = ""
         for a in soup.select("a[href*='/game/']"):
@@ -217,12 +248,12 @@ async def _search_truesteamachievements(
                 game_url = href.rstrip("/")
                 break
         if not game_url:
-            return None
+            return None, "игра не найдена на TrueSteamAchievements"
 
         ach_url = game_url + "/achievements"
-        html = await _fetch_text(client, ach_url)
+        html, err = await _fetch_with_reason(client, ach_url)
         if not html:
-            return None
+            return None, f"страница достижений TrueSteamAchievements недоступна ({err or 'пустой ответ'})"
         soup = BeautifulSoup(html, "lxml")
         needle = (achievement_name or "").lower()
         found = ""
@@ -234,10 +265,10 @@ async def _search_truesteamachievements(
                 if not found or len(txt) < len(found):
                     found = txt
         if not found:
-            return None
-        return {"body": found[:1800], "url": ach_url, "source": "TrueSteamAchievements", "screenshots": []}
-    except Exception:
-        return None
+            return None, "на TrueSteamAchievements совпадений нет"
+        return {"body": found[:1800], "url": ach_url, "source": "TrueSteamAchievements", "screenshots": []}, ""
+    except Exception as e:
+        return None, f"ошибка TrueSteamAchievements ({e.__class__.__name__})"
 
 
 async def find_guide_for_achievement(
@@ -261,13 +292,18 @@ async def find_guide_for_achievement(
         "url": "",
         "lifehacks": [],
         "screenshots": [],
+        "status": "not_found",
+        "reason": "",
     }
     cache = cache if cache is not None else {}
+    reasons: list[str] = []
 
     try:
         if "_steam_guides" not in cache:
             cache["_steam_guides"] = await _search_steam_guides(client, appid)
-        guides = cache.get("_steam_guides") or []
+        guides, list_reason = cache.get("_steam_guides") or ([], "")
+        if list_reason:
+            reasons.append(list_reason)
 
         details = cache.setdefault("_steam_details", {})
         best = None          # (score, detail, section)
@@ -289,6 +325,9 @@ async def find_guide_for_achievement(
             elif fallback is None:
                 fallback = (detail, section)
 
+        if guides and not best and not fallback:
+            reasons.append("гайды Steam найдены, но текст не удалось извлечь")
+
         chosen = None
         if best is not None:
             _, detail, section, g = best
@@ -309,9 +348,13 @@ async def find_guide_for_achievement(
 
         # External fallbacks only when Steam guides gave us nothing useful.
         if chosen is None:
-            chosen = await _search_steamhunters(client, appid, achievement_name)
+            chosen, sh_reason = await _search_steamhunters(client, appid, achievement_name)
+            if chosen is None and sh_reason:
+                reasons.append(sh_reason)
         if chosen is None:
-            chosen = await _search_truesteamachievements(client, game_name, achievement_name)
+            chosen, tsa_reason = await _search_truesteamachievements(client, game_name, achievement_name)
+            if chosen is None and tsa_reason:
+                reasons.append(tsa_reason)
 
         if chosen:
             body = (chosen.get("body") or "").strip()
@@ -320,12 +363,17 @@ async def find_guide_for_achievement(
                 result["source"] = chosen.get("source") or ""
                 result["url"] = chosen.get("url") or ""
                 result["screenshots"] = list(chosen.get("screenshots") or [])[:8]
+                result["status"] = "ok"
+                result["reason"] = ""
                 result["lifehacks"].extend(
                     _extract_lifehacks(body, result["source"], result["url"])
                 )
                 # If the source is already Russian, mirror it to the RU tab.
                 if re.search(r"[А-Яа-яЁё]", body):
                     result["guide_ru"] = body[:4000]
+
+        if result["status"] != "ok":
+            result["reason"] = "; ".join(dict.fromkeys(reasons)) or "совпадений не найдено"
 
         # Dedupe lifehacks.
         seen: set[str] = set()
@@ -338,5 +386,7 @@ async def find_guide_for_achievement(
             uniq.append(h)
         result["lifehacks"] = uniq[:8]
         return result
-    except Exception:
+    except Exception as e:
+        result["status"] = "error"
+        result["reason"] = f"ошибка поиска ({e.__class__.__name__})"
         return result
