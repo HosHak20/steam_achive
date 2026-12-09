@@ -638,13 +638,21 @@ def _save_guide_result(conn, user_id: int, appid: int, api_name: str,
                        res: dict, shots: list, existing_lifehacks_json) -> dict:
     """Persist a search result. Only a real guide refreshes guide_cached_at;
     "not found" keeps the old cache but records the reason and check time."""
-    ok = res.get("status") == "ok" and bool(
+    has_content = bool(
         (res.get("guide_ru") or "").strip()
         or (res.get("guide_en") or "").strip()
         or (res.get("url") or "").strip()
     )
+    status_raw = res.get("status")
+    if status_raw == "ok":
+        ok = has_content
+    elif status_raw in (None, ""):
+        # Backward compat: old callers/fakes may omit status.
+        ok = has_content
+    else:
+        ok = False
     merged = _merge_lifehacks(existing_lifehacks_json, res.get("lifehacks") or [])
-    status = "ok" if ok else (res.get("status") or "not_found")
+    status = "ok" if ok else (status_raw or "not_found")
     reason = "" if ok else (res.get("reason") or "Гайд не найден.")
     now = now_iso()
     conn.execute(_GUIDE_UPSERT, (

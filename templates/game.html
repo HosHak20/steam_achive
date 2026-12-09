@@ -233,6 +233,24 @@
         <div id="m-guide-ru" class="guide-box"></div>
         <div id="m-guide-en" class="guide-box hidden"></div>
         <div id="m-guide-source" class="muted small" style="margin-top:8px;"></div>
+
+        <div class="ai-guide-actions">
+          <button class="btn btn-ghost btn-small" id="btn-ai-guide" onclick="improveGuideWithAI()">✨ Улучшить гайд (ИИ)</button>
+          <span class="muted small">Локальная модель: структурирует найденный текст в понятные шаги (без авто-сохранения).</span>
+        </div>
+        <div id="m-ai-guide-wrap" class="ai-guide-draft hidden">
+          <div class="ai-guide-draft-head">
+            <div class="ai-guide-draft-title">AI-черновик <span id="m-ai-guide-model" class="muted small"></span></div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn btn-ghost btn-small" onclick="applyAIGuide('ru')">Вставить в RU</button>
+              <button class="btn btn-ghost btn-small" onclick="applyAIGuide('en')">Вставить в EN</button>
+              <button class="btn btn-primary btn-small" onclick="applyAIGuideAndSave()">Применить и сохранить</button>
+            </div>
+          </div>
+          <div id="m-ai-guide-status" class="muted small" style="margin-bottom:8px;"></div>
+          <pre id="m-ai-guide-text" class="guide-box ai-guide-text"></pre>
+        </div>
+
         <div class="manual-edit">
           <details>
             <summary class="muted small">Редактировать гайд вручную</summary>

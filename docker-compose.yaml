@@ -21,8 +21,8 @@ services:
       STEAM_API_DELAY: "${STEAM_API_DELAY:-0.35}"
       STORE_API_DELAY: "${STORE_API_DELAY:-0.5}"
     volumes:
-      - tracker_data:/app/data
-      - tracker_storage:/app/storage
+      - /etc/steam_tracker_data:/app/data
+      - /etc/steam_tracker_storage:/app/storage
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${PORT}/health || exit 1"]
       interval: 30s
@@ -31,5 +31,5 @@ services:
       start_period: 20s
 
 volumes:
-  tracker_data: /etc/steam_tracker_data
-  tracker_storage: /etc/steam_tracker_storage
+  tracker_data: 
+  tracker_storage: 

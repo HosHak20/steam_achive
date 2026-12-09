@@ -1,9 +1,14 @@
-"""Guide / lifehack aggregation.
+﻿"""Guide / lifehack aggregation.
 
 Priority:
   1. Steam Community guides (official-tagged first)
   2. SteamHunters
   3. TrueSteamAchievements
+
+Step 2 (optional, local): rank/filter candidates with Ollama embeddings
+(bge-m3) + heuristics so obvious junk is deprioritized. If Ollama is not
+available, heuristics-only ranking is used.
+
 If nothing is found the UI clearly says "нет гайда" and the user can fill the
 text manually (it is persisted in SQLite).
 """
@@ -18,6 +23,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 import config
+from services import guide_ai
 
 # Short in-process caches so opening several achievements of one game does not
 # re-download the same listing/detail pages. Only the guide listing caches
@@ -32,6 +38,10 @@ _HTTP_HEADERS = {
     "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
 }
+
+# Minimum semantic score to trust a weak (non-mention) candidate when embeddings
+# are available. Mentioned Steam sections bypass this.
+_MIN_AI_SCORE = 0.18
 
 
 def _clean(s: str | None) -> str:
@@ -199,6 +209,60 @@ def _pick_relevant_section(body: str, achievement_name: str) -> str:
     return body[start:end].strip()
 
 
+def _heuristic_score(text: str, *, achievement_name: str, achievement_description: str = "", game_name: str = "") -> float:
+    """Cheap local relevance score used even without Ollama."""
+    t = (text or "").strip()
+    if not t:
+        return -999.0
+    low = t.lower()
+    score = 0.0
+    name = (achievement_name or "").strip().lower()
+    desc = (achievement_description or "").strip().lower()
+    game = (game_name or "").strip().lower()
+
+    if len(t) < 40:
+        score -= 2.0
+    elif len(t) < 120:
+        score -= 0.6
+    elif len(t) > 250:
+        score += 0.4
+    if len(t) > 800:
+        score += 0.15
+
+    if name:
+        if name in low:
+            score += 3.0
+        else:
+            # partial token overlap
+            name_tokens = [tok for tok in re.findall(r"[a-z0-9а-яё]{3,}", name) if tok not in {"the", "and", "for"}]
+            if name_tokens:
+                hits = sum(1 for tok in name_tokens if tok in low)
+                score += min(1.5, 0.35 * hits)
+                if hits == 0:
+                    score -= 0.8
+
+    if desc:
+        desc_tokens = [tok for tok in re.findall(r"[a-z0-9а-яё]{4,}", desc)][:8]
+        hits = sum(1 for tok in desc_tokens if tok in low)
+        score += min(0.8, 0.12 * hits)
+
+    if game and game in low:
+        score += 0.1
+
+    # junk/navigation signals
+    junk_hits = sum(1 for s in (
+        "sign in", "log in", "privacy policy", "cookie policy", "all rights reserved",
+        "related achievements", "view all guides", "advertisement",
+    ) if s in low)
+    score -= junk_hits * 0.5
+
+    # very link-heavy / no sentences
+    letters = len(re.findall(r"[A-Za-zА-Яа-яЁё]", t))
+    if letters < 40:
+        score -= 1.5
+    return round(score, 4)
+
+
 async def _search_steamhunters(
     client: httpx.AsyncClient, appid: int, achievement_name: str
 ) -> tuple[dict | None, str]:
@@ -271,6 +335,59 @@ async def _search_truesteamachievements(
         return None, f"ошибка TrueSteamAchievements ({e.__class__.__name__})"
 
 
+def _build_query(game_name: str, achievement_name: str, achievement_description: str) -> str:
+    parts = [
+        f"Steam achievement guide for game: {game_name}",
+        f"Achievement: {achievement_name}",
+    ]
+    desc = _clean(achievement_description)
+    if desc:
+        parts.append(f"Description: {desc[:300]}")
+    parts.append("Need specific steps to unlock this achievement.")
+    return "\n".join(parts)
+
+
+async def _rank_candidates(
+    *,
+    game_name: str,
+    achievement_name: str,
+    achievement_description: str,
+    candidates: list[dict],
+) -> list[dict]:
+    # First pass: cheap local heuristics (always available).
+    for c in candidates:
+        c["heuristic_score"] = _heuristic_score(
+            c.get("body") or "",
+            achievement_name=achievement_name,
+            achievement_description=achievement_description,
+            game_name=game_name,
+        )
+    candidates.sort(key=lambda c: c.get("heuristic_score", -999), reverse=True)
+
+    # Second pass: semantic rerank with local embeddings when available.
+    # Only send top candidates to keep it lazy/fast.
+    top = candidates[:6]
+    query = _build_query(game_name, achievement_name, achievement_description)
+    try:
+        ranked = await guide_ai.rank_candidates(query, top, achievement_name=achievement_name)
+    except Exception:
+        ranked = top
+
+    # merge back: ranked top first, then the rest (preserve candidate dicts)
+    merged: list[dict] = []
+    seen_keys: set[tuple] = set()
+    for c in ranked:
+        k = (c.get("url"), c.get("source"), (c.get("body") or "")[:120])
+        seen_keys.add(k)
+        merged.append(c)
+    for c in candidates:
+        k = (c.get("url"), c.get("source"), (c.get("body") or "")[:120])
+        if k in seen_keys:
+            continue
+        merged.append(c)
+    return merged
+
+
 async def find_guide_for_achievement(
     client: httpx.AsyncClient,
     *,
@@ -306,8 +423,7 @@ async def find_guide_for_achievement(
             reasons.append(list_reason)
 
         details = cache.setdefault("_steam_details", {})
-        best = None          # (score, detail, section)
-        fallback = None      # (detail, section) for guides that don't mention the name
+        candidates: list[dict] = []
 
         for g in guides:
             url = g["url"]
@@ -317,44 +433,78 @@ async def find_guide_for_achievement(
             if not detail or not detail.get("body"):
                 continue
             section = _pick_relevant_section(detail["body"], achievement_name)
-            mentions = bool(achievement_name) and achievement_name.lower() in section.lower()
-            if mentions:
-                score = (2 if g.get("is_official") else 1, len(section))
-                if best is None or score > best[0]:
-                    best = (score, detail, section, g)
-            elif fallback is None:
-                fallback = (detail, section)
+            mentions = bool(achievement_name) and achievement_name.lower() in (section or "").lower()
+            source = "Steam Community Guide (official)" if g.get("is_official") else "Steam Community Guide"
+            candidates.append({
+                "body": section,
+                "full_body": (detail.get("body") or "")[:12000],
+                "url": g["url"],
+                "source": source,
+                "screenshots": detail.get("screenshots") or [],
+                "mentions_name": mentions,
+                "is_official": bool(g.get("is_official")),
+                "origin": "steam",
+            })
 
-        if guides and not best and not fallback:
+        if guides and not candidates:
             reasons.append("гайды Steam найдены, но текст не удалось извлечь")
 
-        chosen = None
-        if best is not None:
-            _, detail, section, g = best
-            chosen = {
-                "body": section,
-                "url": g["url"],
-                "source": "Steam Community Guide (official)" if g.get("is_official") else "Steam Community Guide",
-                "screenshots": detail.get("screenshots") or [],
-            }
-        elif fallback is not None:
-            detail, section = fallback
-            chosen = {
-                "body": section,
-                "url": detail["url"],
-                "source": "Steam Community Guide",
-                "screenshots": detail.get("screenshots") or [],
-            }
+        # External fallbacks as candidates (used when Steam gives nothing good).
+        sh, sh_reason = await _search_steamhunters(client, appid, achievement_name)
+        if sh and (sh.get("body") or "").strip():
+            candidates.append({
+                "body": sh["body"],
+                "url": sh.get("url") or "",
+                "source": sh.get("source") or "SteamHunters",
+                "screenshots": sh.get("screenshots") or [],
+                "mentions_name": True,
+                "is_official": False,
+                "origin": "steamhunters",
+            })
+        elif sh_reason:
+            reasons.append(sh_reason)
 
-        # External fallbacks only when Steam guides gave us nothing useful.
-        if chosen is None:
-            chosen, sh_reason = await _search_steamhunters(client, appid, achievement_name)
-            if chosen is None and sh_reason:
-                reasons.append(sh_reason)
-        if chosen is None:
-            chosen, tsa_reason = await _search_truesteamachievements(client, game_name, achievement_name)
-            if chosen is None and tsa_reason:
-                reasons.append(tsa_reason)
+        tsa, tsa_reason = await _search_truesteamachievements(client, game_name, achievement_name)
+        if tsa and (tsa.get("body") or "").strip():
+            candidates.append({
+                "body": tsa["body"],
+                "url": tsa.get("url") or "",
+                "source": tsa.get("source") or "TrueSteamAchievements",
+                "screenshots": tsa.get("screenshots") or [],
+                "mentions_name": True,
+                "is_official": False,
+                "origin": "tsa",
+            })
+        elif tsa_reason:
+            reasons.append(tsa_reason)
+
+        chosen = None
+        if candidates:
+            ranked = await _rank_candidates(
+                game_name=game_name,
+                achievement_name=achievement_name,
+                achievement_description=achievement_description,
+                candidates=candidates,
+            )
+
+            # Prefer candidates that actually mention the achievement name.
+            mentioned = [c for c in ranked if c.get("mentions_name")]
+            pool = mentioned if mentioned else ranked
+            best = pool[0] if pool else None
+
+            # Guard against obvious junk when we only have weak non-mention matches.
+            if best and not best.get("mentions_name"):
+                ai_score = best.get("ai_score")
+                h_score = float(best.get("heuristic_score") or 0.0)
+                if ai_score is not None and float(ai_score) < _MIN_AI_SCORE and h_score < 1.2:
+                    best = None
+                elif ai_score is None and h_score < 1.2:
+                    best = None
+
+            if best is None and mentioned:
+                best = mentioned[0]
+
+            chosen = best
 
         if chosen:
             body = (chosen.get("body") or "").strip()

@@ -33,6 +33,15 @@ GUIDE_MAX_ACHIEVEMENTS_PER_GAME = int(os.getenv("GUIDE_MAX_ACHIEVEMENTS_PER_GAME
 # again automatically. "Повторить поиск" bypasses it.
 GUIDE_RETRY_HOURS = float(os.getenv("GUIDE_RETRY_HOURS", "6"))
 
+# Local AI (Ollama). Step 2 uses embeddings to rank/filter guide candidates.
+# Step 3 (manual button) uses an LLM to normalize a guide into clear steps.
+# Both are optional: if Ollama is unavailable, search falls back to heuristics.
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "bge-m3").strip()
+OLLAMA_LLM_MODEL = os.getenv("OLLAMA_LLM_MODEL", "qwen2.5:1.5b-instruct").strip()
+OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
+GUIDE_AI_MAX_CHARS = int(os.getenv("GUIDE_AI_MAX_CHARS", "6000"))
+
 STEAM_API_BASE = "https://api.steampowered.com"
 STEAM_STORE_BASE = "https://store.steampowered.com"
 STEAM_COMMUNITY_BASE = "https://steamcommunity.com"

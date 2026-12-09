@@ -320,10 +320,23 @@
   // ------------------------------------------------------------------
   let currentAchievement = null;
   let currentGuideTab = 'ru';
+  let currentAIGuide = null;
 
   function getAchievement(apiName) {
     const list = window.__ACHIEVEMENTS__ || [];
     return list.find((a) => a.api_name === apiName) || null;
+  }
+
+  function resetAIGuideDraft() {
+    currentAIGuide = null;
+    const wrap = $('#m-ai-guide-wrap');
+    const text = $('#m-ai-guide-text');
+    const status = $('#m-ai-guide-status');
+    const model = $('#m-ai-guide-model');
+    if (wrap) wrap.classList.add('hidden');
+    if (text) text.textContent = '';
+    if (status) status.textContent = '';
+    if (model) model.textContent = '';
   }
 
   window.openAchievement = function openAchievement(apiName) {
@@ -331,6 +344,7 @@
     if (!a) return;
     currentAchievement = a;
     currentGuideTab = 'ru';
+    resetAIGuideDraft();
 
     const icon = a.achieved ? (a.icon || a.icon_gray) : (a.icon_gray || a.icon);
     const iconEl = $('#m-icon');
@@ -779,6 +793,89 @@
       renderGuide(currentAchievement);
       toast('Гайд сохранён');
     } catch (e) { toast(e.message || 'Ошибка сохранения гайда', true); }
+  };
+
+  function pickGuideTextForAI(a) {
+    if (!a) return '';
+    // Prefer the tab the user is reading / the richer text.
+    const ru = (a.guide_ru || '').trim();
+    const en = (a.guide_en || '').trim();
+    if (currentGuideTab === 'en') return en || ru;
+    return ru || en;
+  }
+
+  window.improveGuideWithAI = async function improveGuideWithAI() {
+    if (!currentAchievement) return;
+    const a = currentAchievement;
+    const btn = $('#btn-ai-guide');
+    const wrap = $('#m-ai-guide-wrap');
+    const textEl = $('#m-ai-guide-text');
+    const statusEl = $('#m-ai-guide-status');
+    const modelEl = $('#m-ai-guide-model');
+
+    const sourceText = pickGuideTextForAI(a);
+    if (!sourceText) {
+      toast('Нет исходного текста гайда. Сначала дождитесь поиска или добавьте гайд вручную.', true);
+      return;
+    }
+
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Улучшаю...'; }
+    if (wrap) wrap.classList.remove('hidden');
+    if (statusEl) statusEl.textContent = 'Локальная модель обрабатывает гайд... (на CPU может занять 10–40 сек)';
+    if (textEl) textEl.textContent = '';
+    if (modelEl) modelEl.textContent = '';
+
+    try {
+      const r = await postJSON('/api/achievement/guide/ai', {
+        appid: window.__GAME__.appid,
+        apiName: a.api_name,
+        language: currentGuideTab === 'en' ? 'en' : 'ru',
+        text: sourceText,
+      });
+      currentAIGuide = r;
+      if (textEl) textEl.textContent = r.guide || '(пустой ответ)';
+      if (modelEl) modelEl.textContent = r.model ? ('· ' + r.model) : '';
+      if (statusEl) statusEl.textContent = r.short
+        ? ('Готово: ' + r.short)
+        : 'Готово. Проверьте факты и примените вручную.';
+      toast('AI-черновик готов');
+    } catch (e) {
+      if (statusEl) statusEl.textContent = 'Ошибка: ' + (e.message || 'не удалось улучшить гайд');
+      toast(e.message || 'Ошибка AI-улучшения', true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '✨ Улучшить гайд (ИИ)'; }
+    }
+  };
+
+  window.applyAIGuide = function applyAIGuide(lang) {
+    if (!currentAchievement || !currentAIGuide || !currentAIGuide.guide) {
+      toast('Сначала нажмите «Улучшить гайд (ИИ)»', true);
+      return;
+    }
+    const target = lang === 'en' ? 'en' : 'ru';
+    if (target === 'en') {
+      currentAchievement.guide_en = currentAIGuide.guide;
+      const el = $('#edit-guide-en'); if (el) el.value = currentAIGuide.guide;
+    } else {
+      currentAchievement.guide_ru = currentAIGuide.guide;
+      const el = $('#edit-guide-ru'); if (el) el.value = currentAIGuide.guide;
+    }
+    // Mark source so it's clear this was AI-assisted but still reviewable.
+    const src = $('#edit-guide-source');
+    if (src && !src.value.trim()) src.value = 'AI draft (local) from: ' + (currentAchievement.guide_source || 'web guide');
+    renderGuide(currentAchievement);
+    switchGuideTab(target);
+    toast('Черновик вставлен в ' + target.toUpperCase() + '. Нажмите «Сохранить гайд», если всё ок.');
+  };
+
+  window.applyAIGuideAndSave = async function applyAIGuideAndSave() {
+    if (!currentAIGuide || !currentAIGuide.guide) {
+      toast('Сначала нажмите «Улучшить гайд (ИИ)»', true);
+      return;
+    }
+    const lang = currentGuideTab === 'en' ? 'en' : 'ru';
+    window.applyAIGuide(lang);
+    await window.saveGuideManual();
   };
 
   window.addLifehackManual = async function addLifehackManual() {
