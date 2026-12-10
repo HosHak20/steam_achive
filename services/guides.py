@@ -43,6 +43,24 @@ _HTTP_HEADERS = {
 # are available. Mentioned Steam sections bypass this.
 _MIN_AI_SCORE = 0.18
 
+_ACHIEVEMENT_TITLE_RE = re.compile(
+    r"("
+    r"\b100%\b"
+    r"|achievement"          # achievement / achievements
+    r"|достижен"            # достижение / достижения / достижений
+    r"|ачивк"               # ачивка / ачивки / ачивок
+    r"|все\s+достижения"
+    r"|all\s+achievements?"
+    r"|completionist"
+    r"|perfect\s+game"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _title_looks_like_achievement_guide(title: str) -> bool:
+    return bool(_ACHIEVEMENT_TITLE_RE.search((title or "").strip()))
+
 
 def _clean(s: str | None) -> str:
     return re.sub(r"\s+", " ", (s or "")).strip()
@@ -101,19 +119,7 @@ def _extract_lifehacks(text: str, source: str, url: str) -> list[dict]:
     return hacks
 
 
-async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> tuple[list[dict], str]:
-    now = time.monotonic()
-    cached = _guides_cache.get(appid)
-    if cached and now - cached[0] < _GUIDES_LIST_TTL:
-        return cached[1], cached[2]
-
-    url = (
-        f"{config.STEAM_COMMUNITY_BASE}/app/{appid}/guides/"
-        "?browsefilter=toprated&requiredtags%5B%5D=Achievements"
-    )
-    html, err = await _fetch_with_reason(client, url)
-    if not html:
-        return [], f"не удалось загрузить список гайдов Steam ({err or 'пустой ответ'})"
+def _parse_steam_guides_list(html: str) -> list[dict]:
     soup = BeautifulSoup(html, "lxml")
     guides: list[dict] = []
     seen: set[str] = set()
@@ -139,11 +145,75 @@ async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> tuple[l
         if not title:
             continue
         is_official = bool(re.search(r"official", title, re.IGNORECASE))
-        guides.append({"title": title, "url": href, "is_official": is_official})
-    guides.sort(key=lambda g: (0 if g["is_official"] else 1))
+        has_keyword = _title_looks_like_achievement_guide(title)
+        guides.append({
+            "title": title,
+            "url": href,
+            "is_official": is_official,
+            "has_achievement_keyword": has_keyword,
+        })
+    # Prefer official guides, then titles that explicitly mention achievements/100%,
+    # then the original top-rated order.
+    guides.sort(key=lambda g: (
+        0 if g.get("is_official") else 1,
+        0 if g.get("has_achievement_keyword") else 1,
+    ))
+    return guides
+
+
+async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> tuple[list[dict], str]:
+    now = time.monotonic()
+    cached = _guides_cache.get(appid)
+    if cached and now - cached[0] < _GUIDES_LIST_TTL:
+        return cached[1], cached[2]
+
+    reasons: list[str] = []
+    guides: list[dict] = []
+    seen_urls: set[str] = set()
+
+    # 1) Main source: Steam guides explicitly tagged as Achievements.
+    tagged_url = (
+        f"{config.STEAM_COMMUNITY_BASE}/app/{appid}/guides/"
+        "?browsefilter=toprated&requiredtags%5B%5D=Achievements"
+    )
+    html, err = await _fetch_with_reason(client, tagged_url)
+    if html:
+        for g in _parse_steam_guides_list(html):
+            if g["url"] in seen_urls:
+                continue
+            seen_urls.add(g["url"])
+            guides.append(g)
+    else:
+        reasons.append(f"не удалось загрузить список гайдов Steam ({err or 'пустой ответ'})")
+
+    # 2) Fallback/addition: some authors don't tag the guide but put
+    # "Achievements/100%/достижения" in the title. Fetch a broader list and keep
+    # only keyword-matching titles to avoid noise.
+    keyword_matches = [g for g in guides if g.get("has_achievement_keyword") or g.get("is_official")]
+    need_broader = len(keyword_matches) < 3
+    if need_broader:
+        broad_url = f"{config.STEAM_COMMUNITY_BASE}/app/{appid}/guides/?browsefilter=toprated"
+        broad_html, broad_err = await _fetch_with_reason(client, broad_url)
+        if broad_html:
+            for g in _parse_steam_guides_list(broad_html):
+                if g["url"] in seen_urls:
+                    continue
+                if not (g.get("has_achievement_keyword") or g.get("is_official")):
+                    continue
+                seen_urls.add(g["url"])
+                guides.append(g)
+        elif not guides:
+            reasons.append(f"не удалось загрузить общий список гайдов Steam ({broad_err or 'пустой ответ'})")
+
+    guides.sort(key=lambda g: (
+        0 if g.get("is_official") else 1,
+        0 if g.get("has_achievement_keyword") else 1,
+    ))
+
     if not guides:
-        return [], "на Steam нет гайдов по этому достижению"
-    result = (guides[:5], "")
+        return [], "; ".join(dict.fromkeys(reasons)) or "на Steam нет гайдов по этому достижению"
+    # Keep a few more candidates; ranking below picks the best one.
+    result = (guides[:8], "")
     _guides_cache[appid] = (now, *result)
     return result
 
