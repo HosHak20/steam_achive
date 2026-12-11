@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 import time
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from urllib.parse import quote_plus
 
 from bs4 import BeautifulSoup
@@ -64,6 +65,25 @@ def _title_looks_like_achievement_guide(title: str) -> bool:
 
 def _clean(s: str | None) -> str:
     return re.sub(r"\s+", " ", (s or "")).strip()
+
+
+def _norm_match_text(s: str | None) -> str:
+    """Normalize for fuzzy achievement-name matching (keeps unicode letters/digits)."""
+    t = (s or "").lower().replace("ё", "е")
+    t = re.sub(r"[^0-9a-zа-я]+", " ", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _name_similarity(a: str, b: str) -> float:
+    na, nb = _norm_match_text(a), _norm_match_text(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if na in nb or nb in na:
+        shorter, longer = sorted((na, nb), key=len)
+        return 0.82 + 0.18 * (len(shorter) / max(1, len(longer)))
+    return SequenceMatcher(None, na, nb).ratio()
 
 
 async def _fetch_text(client: httpx.AsyncClient, url: str) -> str | None:
@@ -218,6 +238,27 @@ async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> tuple[l
     return result
 
 
+def _split_steam_guide_sections(soup: BeautifulSoup) -> list[dict]:
+    sections: list[dict] = []
+    seen: set[str] = set()
+    for sub in soup.select(".guide.subSections .subSection"):
+        title_el = sub.select_one(".subSectionTitle")
+        desc_el = sub.select_one(".subSectionDesc")
+        title = _clean(title_el.get_text(" ", strip=True) if title_el else "")
+        text = _clean(desc_el.get_text(" ", strip=True) if desc_el else "")
+        if not text and not title:
+            continue
+        combined = (title + "\n" + text).strip() if (title and text) else (title or text)
+        if len(combined) < 15:
+            continue
+        key = _norm_match_text(combined)[:220]
+        if key in seen:
+            continue
+        seen.add(key)
+        sections.append({"title": title, "text": text, "combined": combined[:4000]})
+    return sections
+
+
 async def _fetch_steam_guide_detail(client: httpx.AsyncClient, url: str) -> dict | None:
     now = time.monotonic()
     cached = _guide_detail_cache.get(url)
@@ -231,15 +272,21 @@ async def _fetch_steam_guide_detail(client: httpx.AsyncClient, url: str) -> dict
     title_el = soup.select_one(".workshopItemTitle") or soup.select_one("title")
     title = _clean(title_el.get_text(" ", strip=True) if title_el else "")
 
+    sections = _split_steam_guide_sections(soup)
     parts: list[str] = []
-    for el in soup.select(
-        ".guide.subSections .subSection.desc, "
-        ".subSection.detailBox .subSectionDesc, "
-        ".guide .subSectionDesc"
-    ):
-        t = _clean(el.get_text(" ", strip=True))
-        if t:
-            parts.append(t)
+    if sections:
+        for sec in sections:
+            if sec.get("combined"):
+                parts.append(sec["combined"])
+    else:
+        for el in soup.select(
+            ".guide.subSections .subSection.desc, "
+            ".subSection.detailBox .subSectionDesc, "
+            ".guide .subSectionDesc"
+        ):
+            t = _clean(el.get_text(" ", strip=True))
+            if t:
+                parts.append(t)
     body = "\n".join(parts)
     if not body:
         desc = soup.select_one(".workshopItemDescription")
@@ -258,7 +305,13 @@ async def _fetch_steam_guide_detail(client: httpx.AsyncClient, url: str) -> dict
                     seen.add(clean)
                     screenshots.append(clean)
 
-    result = {"title": title, "body": body[:16000], "screenshots": screenshots[:10], "url": url}
+    result = {
+        "title": title,
+        "body": body[:16000],
+        "sections": sections[:120],
+        "screenshots": screenshots[:10],
+        "url": url,
+    }
     _guide_detail_cache[url] = (now, result)
     return result
 
@@ -305,6 +358,132 @@ def _pick_relevant_section(body: str, achievement_name: str) -> str:
     return body[start:end].strip()
 
 
+def _extract_steam_guide_section(
+    detail: dict,
+    *,
+    achievement_name: str,
+    achievement_description: str = "",
+    game_name: str = "",
+) -> tuple[str, bool]:
+    """Pick the most relevant Steam-guide section for one achievement.
+
+    Preference order:
+      1) exact/fuzzy section-title match to achievement name
+      2) best-scoring section by name/description/text heuristics
+      3) full guide body fallback (lets AI see context instead of a bad cut)
+    """
+    sections = detail.get("sections") or []
+    body = (detail.get("body") or "").strip()
+    name = (achievement_name or "").strip()
+    if not sections:
+        section = _pick_relevant_section(body, name)
+        mentions = bool(name) and _norm_match_text(name) in _norm_match_text(section or body)
+        return section or body[:4000], mentions
+
+    best = None
+    best_score = -999.0
+    best_title_sim = 0.0
+    best_mentions = False
+    name_norm = _norm_match_text(name)
+    # Some achievements are split across several sections (e.g. collectibles
+    # "Explorer (Chapters 1-9)" + "Explorer (Chapters 10-13)"). Keep every
+    # section whose title is clearly this achievement so the result is complete.
+    title_matches: list[dict] = []
+
+    for sec in sections:
+        title = (sec.get("title") or "").strip()
+        text = (sec.get("text") or sec.get("combined") or "").strip()
+        combined = (sec.get("combined") or (title + "\n" + text).strip()).strip()
+        if not combined:
+            continue
+        title_norm = _norm_match_text(title)
+        title_sim = _name_similarity(name, title)
+        mentions = bool(name_norm) and (name_norm in _norm_match_text(combined))
+        title_is_achievement = bool(
+            name_norm and title_norm and
+            (title_norm == name_norm or name_norm in title_norm)
+        )
+        if title_is_achievement:
+            title_matches.append(sec)
+        score = _heuristic_score(
+            combined,
+            achievement_name=achievement_name,
+            achievement_description=achievement_description,
+            game_name=game_name,
+        )
+        if title_sim >= 0.93:
+            score += 8.0
+        elif title_sim >= 0.80:
+            score += 5.0 + (title_sim - 0.8) * 5.0
+        elif title_sim >= 0.62:
+            score += 2.0
+        if mentions and title_norm and name_norm and (name_norm in title_norm or title_norm in name_norm):
+            score += 2.5
+        if len(text) < 30 and title_sim < 0.8:
+            score -= 0.8
+
+        if (score > best_score
+                or (score == best_score and title_sim > best_title_sim)
+                or (score == best_score and title_sim == best_title_sim and mentions and not best_mentions)):
+            best = sec
+            best_score = score
+            best_title_sim = title_sim
+            best_mentions = mentions
+
+    if title_matches:
+        chunks: list[str] = []
+        seen_chunks: set[str] = set()
+        for sec in title_matches:
+            title = (sec.get("title") or "").strip()
+            text = (sec.get("text") or sec.get("combined") or "").strip()
+            picked = ((title + "\n\n" + text).strip() if title else text).strip()
+            key = _norm_match_text(picked)[:160]
+            if not picked or key in seen_chunks:
+                continue
+            seen_chunks.add(key)
+            chunks.append(picked)
+        if chunks:
+            limit = 12000
+            if sum(len(c) for c in chunks) > limit:
+                # Fair share per section so every split part is represented.
+                parts: list[str] = []
+                remaining = limit
+                left = len(chunks)
+                for c in chunks:
+                    share = max(800, remaining // max(1, left))
+                    piece = c[:share]
+                    parts.append(piece)
+                    remaining -= len(piece)
+                    left -= 1
+                    if remaining <= 0:
+                        break
+                merged = "\n\n".join(parts).strip()
+            else:
+                merged = "\n\n".join(chunks).strip()
+            if merged:
+                return merged[:limit], True
+
+    if best:
+        title = (best.get("title") or "").strip()
+        text = (best.get("text") or best.get("combined") or "").strip()
+        picked = ((title + "\n\n" + text).strip() if title else text).strip()
+        # A strong title/name match means we can trust this section alone.
+        if best_title_sim >= 0.80 or (best_mentions and best_score >= 2.5):
+            return picked[:4000], True
+        # Weak match: keep the section first, but include full body so downstream
+        # ranking/LLM still has context (better than a wrong narrow cut).
+        if body and _norm_match_text(picked) not in _norm_match_text(body):
+            combined = (picked + "\n\n---\n\n" + body).strip()
+        else:
+            combined = body or picked
+        body_mentions = bool(name_norm) and name_norm in _norm_match_text(body)
+        return combined[:12000], (best_mentions or body_mentions)
+
+    section = _pick_relevant_section(body, name)
+    mentions = bool(name_norm) and name_norm in _norm_match_text(section or body)
+    return section or body[:4000], mentions
+
+
 def _heuristic_score(text: str, *, achievement_name: str, achievement_description: str = "", game_name: str = "") -> float:
     """Cheap local relevance score used even without Ollama."""
     t = (text or "").strip()
@@ -326,13 +505,18 @@ def _heuristic_score(text: str, *, achievement_name: str, achievement_descriptio
         score += 0.15
 
     if name:
-        if name in low:
+        name_norm = _norm_match_text(name)
+        t_norm = _norm_match_text(t)
+        if name_norm and name_norm in t_norm:
             score += 3.0
         else:
-            # partial token overlap
-            name_tokens = [tok for tok in re.findall(r"[a-z0-9а-яё]{3,}", name) if tok not in {"the", "and", "for"}]
+            # partial token overlap (punctuation/ё-insensitive)
+            name_tokens = [
+                tok for tok in re.findall(r"[a-z0-9а-я]{3,}", name_norm)
+                if tok not in {"the", "and", "for"}
+            ]
             if name_tokens:
-                hits = sum(1 for tok in name_tokens if tok in low)
+                hits = sum(1 for tok in name_tokens if tok in t_norm)
                 score += min(1.5, 0.35 * hits)
                 if hits == 0:
                     score -= 0.8
@@ -452,11 +636,14 @@ async def _rank_candidates(
 ) -> list[dict]:
     # First pass: cheap local heuristics (always available).
     for c in candidates:
-        c["heuristic_score"] = _heuristic_score(
-            c.get("body") or "",
-            achievement_name=achievement_name,
-            achievement_description=achievement_description,
-            game_name=game_name,
+        c["heuristic_score"] = (
+            _heuristic_score(
+                c.get("body") or "",
+                achievement_name=achievement_name,
+                achievement_description=achievement_description,
+                game_name=game_name,
+            )
+            + _candidate_title_bonus(c)
         )
     candidates.sort(key=lambda c: c.get("heuristic_score", -999), reverse=True)
 
@@ -510,6 +697,7 @@ async def _collect_candidates(
     appid: int,
     game_name: str,
     achievement_name: str,
+    achievement_description: str = "",
     cache: dict | None = None,
 ) -> tuple[list[dict], list[str]]:
     """Collect guide candidates from Steam + external sources."""
@@ -533,15 +721,20 @@ async def _collect_candidates(
         if not detail or not detail.get("body"):
             continue
         full_body = (detail.get("body") or "")[:16000]
-        section = _pick_relevant_section(full_body, achievement_name)
-        mentions = bool(achievement_name) and achievement_name.lower() in (section or full_body).lower()
+        section, mentions = _extract_steam_guide_section(
+            detail,
+            achievement_name=achievement_name,
+            achievement_description=achievement_description,
+            game_name=game_name,
+        )
         source = "Steam Community Guide (official)" if g.get("is_official") else "Steam Community Guide"
-        body_for_result = full_body or section
+        body_for_result = (section or full_body).strip()
         candidates.append({
             "body": body_for_result,
             "section": section,
             "full_body": full_body,
             "title": g.get("title") or "",
+            "title_keyword": bool(g.get("has_achievement_keyword")),
             "url": g["url"],
             "source": source,
             "screenshots": detail.get("screenshots") or [],
@@ -584,40 +777,37 @@ async def _collect_candidates(
     return candidates, reasons
 
 
-async def collect_guides_for_ai(
-    client: httpx.AsyncClient,
+def _candidate_title_bonus(c: dict) -> float:
+    bonus = 0.0
+    if c.get("title_keyword"):
+        bonus += 0.45
+    if c.get("is_official"):
+        bonus += 0.2
+    return bonus
+
+
+def _prepare_ai_sources(
+    candidates: list[dict],
     *,
-    appid: int,
-    game_name: str,
     achievement_name: str,
     achievement_description: str = "",
+    game_name: str = "",
     max_sources: int = 3,
     total_chars: int = 8000,
-    cache: dict | None = None,
 ) -> list[dict]:
-    """Pick up to ``max_sources`` distinct guide texts for LLM synthesis.
-
-    Unlike the parser, this does not commit to a single narrow fragment: it
-    ranks sources cheaply and gives the LLM a sliced window of each so it can
-    decide which parts are relevant. Total payload is bounded by
-    ``total_chars`` to keep the CPU model fast and within context.
-    """
-    candidates, _ = await _collect_candidates(
-        client,
-        appid=appid,
-        game_name=game_name,
-        achievement_name=achievement_name,
-        cache=cache,
-    )
+    """Rank candidates and cut up to ``max_sources`` windows for the LLM."""
     if not candidates:
         return []
 
     for c in candidates:
-        c["heuristic_score"] = _heuristic_score(
-            c.get("section") or c.get("body") or "",
-            achievement_name=achievement_name,
-            achievement_description=achievement_description,
-            game_name=game_name,
+        c["heuristic_score"] = (
+            _heuristic_score(
+                c.get("section") or c.get("full_body") or c.get("body") or "",
+                achievement_name=achievement_name,
+                achievement_description=achievement_description,
+                game_name=game_name,
+            )
+            + _candidate_title_bonus(c)
         )
     candidates.sort(key=lambda c: c.get("heuristic_score", -999), reverse=True)
     mentioned = [c for c in candidates if c.get("mentions_name")]
@@ -626,7 +816,11 @@ async def collect_guides_for_ai(
     selected: list[dict] = []
     seen_keys: set[str] = set()
     for c in ordered:
-        text = (c.get("full_body") or c.get("body") or "").strip()
+        text = (c.get("section") or c.get("full_body") or c.get("body") or "").strip()
+        if text and len(text) < 300 and (c.get("full_body") or "").strip():
+            # Too small to be useful on its own: use the full guide and let the
+            # snippet window below find the achievement inside it.
+            text = (c.get("full_body") or text).strip()
         if not text:
             continue
         key = (c.get("url") or "") or text[:120]
@@ -655,21 +849,44 @@ async def collect_guides_for_ai(
     return out
 
 
-async def find_guide_for_achievement(
+async def collect_guides_for_ai(
     client: httpx.AsyncClient,
     *,
     appid: int,
     game_name: str,
     achievement_name: str,
-    achievement_description: str,
+    achievement_description: str = "",
+    max_sources: int = 3,
+    total_chars: int = 8000,
     cache: dict | None = None,
-) -> dict:
-    """Find a guide + lifehacks for one achievement.
+) -> list[dict]:
+    """Pick up to ``max_sources`` distinct guide texts for LLM synthesis.
 
-    ``cache`` can be reused for all achievements of one game to avoid fetching
-    the same guide pages over and over during a sync.
+    Unlike the parser, this does not commit to a single narrow fragment: it
+    ranks sources cheaply and gives the LLM a sliced window of each so it can
+    decide which parts are relevant. Total payload is bounded by
+    ``total_chars`` to keep the CPU model fast and within context.
     """
-    result = {
+    candidates, _ = await _collect_candidates(
+        client,
+        appid=appid,
+        game_name=game_name,
+        achievement_name=achievement_name,
+        achievement_description=achievement_description,
+        cache=cache,
+    )
+    return _prepare_ai_sources(
+        candidates,
+        achievement_name=achievement_name,
+        achievement_description=achievement_description,
+        game_name=game_name,
+        max_sources=max_sources,
+        total_chars=total_chars,
+    )
+
+
+def _empty_guide_result() -> dict:
+    return {
         "guide_ru": "",
         "guide_en": "",
         "source": "",
@@ -679,99 +896,139 @@ async def find_guide_for_achievement(
         "status": "not_found",
         "reason": "",
     }
-    cache = cache if cache is not None else {}
-    reasons: list[str] = []
 
+
+def _dedupe_lifehacks(items: list[dict]) -> list[dict]:
+    seen: set[str] = set()
+    out: list[dict] = []
+    for h in items or []:
+        key = (h.get("text") or "").lower().strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(h)
+    return out[:8]
+
+
+async def _select_best_candidate(
+    candidates: list[dict],
+    *,
+    game_name: str,
+    achievement_name: str,
+    achievement_description: str,
+) -> dict | None:
+    """Rank candidates and pick one, preferring ones that mention the name."""
+    if not candidates:
+        return None
+
+    # Rank using a focused section for Steam candidates (less noisy than full page).
+    ranking_candidates = []
+    for c in candidates:
+        rc = dict(c)
+        if c.get("origin") == "steam":
+            rc["body"] = (c.get("section") or c.get("body") or "")[:6000]
+        ranking_candidates.append(rc)
+
+    ranked = await _rank_candidates(
+        game_name=game_name,
+        achievement_name=achievement_name,
+        achievement_description=achievement_description,
+        candidates=ranking_candidates,
+    )
+
+    # Map ranking back to original candidates (which may carry full_body).
+    def _key(c: dict) -> tuple:
+        return (
+            c.get("url"),
+            c.get("source"),
+            (c.get("full_body") or c.get("body") or "")[:120],
+        )
+
+    by_key = {_key(c): c for c in candidates}
+    ranked_full: list[dict] = []
+    for c in ranked:
+        orig = by_key.get(_key(c))
+        if orig:
+            merged = dict(orig)
+            merged["ai_score"] = c.get("ai_score")
+            merged["heuristic_score"] = c.get("heuristic_score")
+            ranked_full.append(merged)
+        else:
+            ranked_full.append(c)
+
+    mentioned = [c for c in ranked_full if c.get("mentions_name")]
+    pool = mentioned if mentioned else ranked_full
+    best = pool[0] if pool else None
+
+    # Guard against obvious junk when we only have weak non-mention matches.
+    if best and not best.get("mentions_name"):
+        ai_score = best.get("ai_score")
+        h_score = float(best.get("heuristic_score") or 0.0)
+        if ai_score is not None and float(ai_score) < _MIN_AI_SCORE and h_score < 1.2:
+            best = None
+        elif ai_score is None and h_score < 1.2:
+            best = None
+
+    if best is None and mentioned:
+        best = mentioned[0]
+    return best
+
+
+def _apply_best_to_result(result: dict, best: dict) -> dict:
+    body = (best.get("body") or "").strip()
+    if not body:
+        return result
+    max_len = 12000 if best.get("origin") == "steam" else 4000
+    result["guide_en"] = body[:max_len]
+    result["source"] = best.get("source") or ""
+    result["url"] = best.get("url") or ""
+    result["screenshots"] = list(best.get("screenshots") or [])[:8]
+    result["status"] = "ok"
+    result["reason"] = ""
+    result["lifehacks"].extend(
+        _extract_lifehacks(body, result["source"], result["url"])
+    )
+    # If the source is already Russian, mirror it to the RU tab.
+    if re.search(r"[А-Яа-яЁё]", body):
+        result["guide_ru"] = body[:max_len]
+    return result
+
+
+async def find_guide_for_achievement(
+    client: httpx.AsyncClient,
+    *,
+    appid: int,
+    game_name: str,
+    achievement_name: str,
+    achievement_description: str,
+    cache: dict | None = None,
+) -> dict:
+    """Find a guide + lifehacks for one achievement (fast parser path).
+
+    Used by the bulk "refresh all guides" action and as an AI fallback.
+    """
+    result = _empty_guide_result()
+    cache = cache if cache is not None else {}
     try:
         candidates, reasons = await _collect_candidates(
             client,
             appid=appid,
             game_name=game_name,
             achievement_name=achievement_name,
+            achievement_description=achievement_description,
             cache=cache,
         )
-
-        chosen = None
-        if candidates:
-            # Rank using a focused section for Steam candidates (less noisy than full page).
-            ranking_candidates = []
-            for c in candidates:
-                rc = dict(c)
-                if c.get("origin") == "steam":
-                    rc["body"] = (c.get("section") or c.get("body") or "")[:4000]
-                ranking_candidates.append(rc)
-
-            ranked = await _rank_candidates(
-                game_name=game_name,
-                achievement_name=achievement_name,
-                achievement_description=achievement_description,
-                candidates=ranking_candidates,
-            )
-
-            # Map ranking back to original candidates (which may carry full_body).
-            by_key = {(c.get("url"), c.get("source"), (c.get("full_body") or c.get("body") or "")[:120]): c for c in candidates}
-            ranked_full: list[dict] = []
-            for c in ranked:
-                orig = by_key.get((c.get("url"), c.get("source"), (c.get("full_body") or c.get("body") or "")[:120]))
-                if orig:
-                    merged = dict(orig)
-                    merged["ai_score"] = c.get("ai_score")
-                    merged["heuristic_score"] = c.get("heuristic_score")
-                    ranked_full.append(merged)
-                else:
-                    ranked_full.append(c)
-
-            # Prefer candidates that actually mention the achievement name.
-            mentioned = [c for c in ranked_full if c.get("mentions_name")]
-            pool = mentioned if mentioned else ranked_full
-            best = pool[0] if pool else None
-
-            # Guard against obvious junk when we only have weak non-mention matches.
-            if best and not best.get("mentions_name"):
-                ai_score = best.get("ai_score")
-                h_score = float(best.get("heuristic_score") or 0.0)
-                if ai_score is not None and float(ai_score) < _MIN_AI_SCORE and h_score < 1.2:
-                    best = None
-                elif ai_score is None and h_score < 1.2:
-                    best = None
-
-            if best is None and mentioned:
-                best = mentioned[0]
-
-            chosen = best
-
-        if chosen:
-            body = (chosen.get("body") or "").strip()
-            # For Steam guides we prefer full page text for AI context; keep a
-            # readable cap to avoid huge DB/UI payloads.
-            max_len = 12000 if chosen.get("origin") == "steam" else 4000
-            if body:
-                result["guide_en"] = body[:max_len]
-                result["source"] = chosen.get("source") or ""
-                result["url"] = chosen.get("url") or ""
-                result["screenshots"] = list(chosen.get("screenshots") or [])[:8]
-                result["status"] = "ok"
-                result["reason"] = ""
-                result["lifehacks"].extend(
-                    _extract_lifehacks(body, result["source"], result["url"])
-                )
-                # If the source is already Russian, mirror it to the RU tab.
-                if re.search(r"[А-Яа-яЁё]", body):
-                    result["guide_ru"] = body[:max_len]
-
+        best = await _select_best_candidate(
+            candidates,
+            game_name=game_name,
+            achievement_name=achievement_name,
+            achievement_description=achievement_description,
+        )
+        if best:
+            _apply_best_to_result(result, best)
         if result["status"] != "ok":
             result["reason"] = "; ".join(dict.fromkeys(reasons)) or "совпадений не найдено"
-
-        # Dedupe lifehacks.
-        seen: set[str] = set()
-        uniq: list[dict] = []
-        for h in result["lifehacks"]:
-            key = (h.get("text") or "").lower().strip()
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            uniq.append(h)
-        result["lifehacks"] = uniq[:8]
+        result["lifehacks"] = _dedupe_lifehacks(result["lifehacks"])
         return result
     except Exception as e:
         result["status"] = "error"
