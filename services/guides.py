@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from urllib.parse import quote_plus
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 import httpx
 
 import config
@@ -238,6 +238,51 @@ async def _search_steam_guides(client: httpx.AsyncClient, appid: int) -> tuple[l
     return result
 
 
+_BLOCK_TAGS = {
+    "br", "p", "div", "li", "ul", "ol", "tr", "td", "table", "blockquote",
+    "h1", "h2", "h3", "h4", "h5", "h6",
+}
+_BOLD_TAGS = ("b", "strong", "u", "h1", "h2", "h3", "h4", "h5", "h6")
+
+
+def _section_lines(el) -> list[str]:
+    """Split a Steam guide section into readable lines, keeping ``<br>`` breaks."""
+    chunks: list[str] = []
+
+    def walk(node) -> None:
+        if isinstance(node, NavigableString):
+            chunks.append(str(node))
+            return
+        name = getattr(node, "name", None)
+        if name == "br":
+            chunks.append("\n")
+            return
+        if name in _BLOCK_TAGS:
+            if chunks and not chunks[-1].endswith("\n"):
+                chunks.append("\n")
+            for child in node.children:
+                walk(child)
+            if chunks and not chunks[-1].endswith("\n"):
+                chunks.append("\n")
+            return
+        for child in node.children:
+            walk(child)
+
+    walk(el)
+    raw = "".join(chunks)
+    lines = [_clean(line) for line in raw.split("\n")]
+    return [line for line in lines if line]
+
+
+def _section_bold_phrases(el) -> list[str]:
+    phrases: list[str] = []
+    for tag in el.find_all(list(_BOLD_TAGS)):
+        text = _clean(tag.get_text(" ", strip=True))
+        if text and len(text) <= 80:
+            phrases.append(text)
+    return phrases
+
+
 def _split_steam_guide_sections(soup: BeautifulSoup) -> list[dict]:
     sections: list[dict] = []
     seen: set[str] = set()
@@ -245,7 +290,8 @@ def _split_steam_guide_sections(soup: BeautifulSoup) -> list[dict]:
         title_el = sub.select_one(".subSectionTitle")
         desc_el = sub.select_one(".subSectionDesc")
         title = _clean(title_el.get_text(" ", strip=True) if title_el else "")
-        text = _clean(desc_el.get_text(" ", strip=True) if desc_el else "")
+        lines = _section_lines(desc_el) if desc_el else []
+        text = "\n".join(lines)
         if not text and not title:
             continue
         combined = (title + "\n" + text).strip() if (title and text) else (title or text)
@@ -255,7 +301,13 @@ def _split_steam_guide_sections(soup: BeautifulSoup) -> list[dict]:
         if key in seen:
             continue
         seen.add(key)
-        sections.append({"title": title, "text": text, "combined": combined[:4000]})
+        sections.append({
+            "title": title,
+            "text": text,
+            "combined": combined[:6000],
+            "lines": lines,
+            "bold_phrases": _section_bold_phrases(desc_el) if desc_el else [],
+        })
     return sections
 
 
@@ -358,6 +410,99 @@ def _pick_relevant_section(body: str, achievement_name: str) -> str:
     return body[start:end].strip()
 
 
+_HEADING_LABELS = {
+    "subchapter", "note", "notes", "tip", "tips", "warning", "missable",
+    "reward", "rewards", "location", "video", "walkthrough", "description",
+    "important", "hint", "objective", "objectives", "collectible",
+}
+_ENTRY_START_RE = re.compile(
+    r"^(souvenir|flower|secret\s+chest|chest|tool|collectible|achievement|achievements|"
+    r"chapter|part|act|section)\b",
+    re.IGNORECASE,
+)
+
+
+def _heading_norm(text: str) -> str:
+    return _norm_match_text(text).rstrip(":")
+
+
+def _section_is_dedicated(sec: dict, name_norm: str) -> bool:
+    """True when the section title is basically just the achievement name."""
+    title_norm = _norm_match_text(sec.get("title") or "")
+    if not title_norm or not name_norm:
+        return False
+    return title_norm == name_norm or title_norm.startswith(name_norm + " ")
+
+
+def _trim_section_for_achievement(
+    sec: dict, achievement_name: str, max_chars: int = 2600
+) -> str:
+    """Cut a mixed guide section down to the block for one achievement.
+
+    Some guides put several achievements (mixed with souvenirs/collectibles)
+    inside one chapter section and list them one after another. Returning the
+    whole section dumps unrelated entries, so start at the achievement name and
+    stop at the next bold/entry heading that is not a sub-label.
+    """
+    lines = sec.get("lines") or []
+    if not lines:
+        return (sec.get("text") or "").strip()[:max_chars]
+    name_norm = _norm_match_text(achievement_name)
+    if not name_norm:
+        return "\n".join(lines)[:max_chars]
+
+    start = -1
+    for i, line in enumerate(lines):
+        ln = _norm_match_text(line)
+        if ln and (ln == name_norm or ln.startswith(name_norm + " ") or name_norm in ln):
+            start = i
+            break
+    if start < 0:
+        return "\n".join(lines)[:max_chars]
+
+    bold_heads = {
+        _heading_norm(p) for p in (sec.get("bold_phrases") or []) if _heading_norm(p)
+    }
+    end = start + 1
+    total = len(lines[start])
+    while end < len(lines):
+        line = lines[end]
+        ln = _norm_match_text(line)
+        head = ""
+        for b in bold_heads:
+            if ln == b or ln.startswith(b + " "):
+                head = b
+                break
+        is_label = bool(head) and head in _HEADING_LABELS
+        entry_start = bool(_ENTRY_START_RE.match(line)) or bool(
+            head and _ENTRY_START_RE.match(head)
+        )
+        # Stop before the next achievement/collectible block (but keep the
+        # current achievement's "Subchapter:", "Note", "MISSABLE" labels).
+        if (head or entry_start) and not is_label and ln != name_norm:
+            break
+        if total + len(line) > max_chars:
+            break
+        end += 1
+        total += len(line) + 1
+    return "\n".join(lines[start:end]).strip()[:max_chars]
+
+
+def _section_payload(
+    sec: dict,
+    *,
+    name_norm: str,
+    achievement_name: str,
+    dedicated: bool,
+) -> str:
+    title = (sec.get("title") or "").strip()
+    text = (sec.get("text") or sec.get("combined") or "").strip()
+    if dedicated:
+        picked = ((title + "\n\n" + text).strip() if title else text).strip()
+        return picked[:8000]
+    return _trim_section_for_achievement(sec, achievement_name)
+
+
 def _extract_steam_guide_section(
     detail: dict,
     *,
@@ -434,9 +579,12 @@ def _extract_steam_guide_section(
         chunks: list[str] = []
         seen_chunks: set[str] = set()
         for sec in title_matches:
-            title = (sec.get("title") or "").strip()
-            text = (sec.get("text") or sec.get("combined") or "").strip()
-            picked = ((title + "\n\n" + text).strip() if title else text).strip()
+            picked = _section_payload(
+                sec,
+                name_norm=name_norm,
+                achievement_name=name,
+                dedicated=_section_is_dedicated(sec, name_norm),
+            )
             key = _norm_match_text(picked)[:160]
             if not picked or key in seen_chunks:
                 continue
@@ -464,24 +612,23 @@ def _extract_steam_guide_section(
                 return merged[:limit], True
 
     if best:
-        title = (best.get("title") or "").strip()
-        text = (best.get("text") or best.get("combined") or "").strip()
-        picked = ((title + "\n\n" + text).strip() if title else text).strip()
+        picked = _section_payload(
+            best,
+            name_norm=name_norm,
+            achievement_name=name,
+            dedicated=_section_is_dedicated(best, name_norm),
+        )
         # A strong title/name match means we can trust this section alone.
         if best_title_sim >= 0.80 or (best_mentions and best_score >= 2.5):
-            return picked[:4000], True
-        # Weak match: keep the section first, but include full body so downstream
-        # ranking/LLM still has context (better than a wrong narrow cut).
-        if body and _norm_match_text(picked) not in _norm_match_text(body):
-            combined = (picked + "\n\n---\n\n" + body).strip()
-        else:
-            combined = body or picked
+            return picked[:8000], True
+        # Weak match: still cap the output; full context is only useful to the
+        # optional AI step, not to the short on-demand guide.
         body_mentions = bool(name_norm) and name_norm in _norm_match_text(body)
-        return combined[:12000], (best_mentions or body_mentions)
+        return picked[:4000], (best_mentions or body_mentions)
 
     section = _pick_relevant_section(body, name)
     mentions = bool(name_norm) and name_norm in _norm_match_text(section or body)
-    return section or body[:4000], mentions
+    return section or body[:3000], mentions
 
 
 def _heuristic_score(text: str, *, achievement_name: str, achievement_description: str = "", game_name: str = "") -> float:
@@ -817,9 +964,14 @@ def _prepare_ai_sources(
     seen_keys: set[str] = set()
     for c in ordered:
         text = (c.get("section") or c.get("full_body") or c.get("body") or "").strip()
-        if text and len(text) < 300 and (c.get("full_body") or "").strip():
-            # Too small to be useful on its own: use the full guide and let the
-            # snippet window below find the achievement inside it.
+        if (
+            text
+            and len(text) < 300
+            and not c.get("mentions_name")
+            and (c.get("full_body") or "").strip()
+        ):
+            # No focused snippet: use the full guide and let the window below
+            # find the achievement inside it.
             text = (c.get("full_body") or text).strip()
         if not text:
             continue
