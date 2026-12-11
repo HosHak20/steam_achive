@@ -434,6 +434,15 @@ def _section_is_dedicated(sec: dict, name_norm: str) -> bool:
     return title_norm == name_norm or title_norm.startswith(name_norm + " ")
 
 
+_ACH_ENTRY_RE = re.compile(r"\bachievement\b|\bдостижен", re.IGNORECASE)
+_TIME_ENTRY_RE = re.compile(r"^\s*[!\-*]*\s*\d{1,2}:\d{2}")
+
+
+def _is_entry_line(line: str) -> bool:
+    """True for walkthrough-style lines like ``12:34 - Achievement X``."""
+    return bool(_ACH_ENTRY_RE.search(line) or _TIME_ENTRY_RE.match(line))
+
+
 def _trim_section_for_achievement(
     sec: dict, achievement_name: str, max_chars: int = 2600
 ) -> str:
@@ -441,8 +450,10 @@ def _trim_section_for_achievement(
 
     Some guides put several achievements (mixed with souvenirs/collectibles)
     inside one chapter section and list them one after another. Returning the
-    whole section dumps unrelated entries, so start at the achievement name and
-    stop at the next bold/entry heading that is not a sub-label.
+    whole section dumps unrelated entries. When the achievement is listed as
+    its own entry (``12:34 - Achievement X``) keep just that entry, so a run of
+    achievements in the text does not leak into the answer. Otherwise fall back
+    to the block that starts at the section line mentioning the name.
     """
     lines = sec.get("lines") or []
     if not lines:
@@ -451,35 +462,62 @@ def _trim_section_for_achievement(
     if not name_norm:
         return "\n".join(lines)[:max_chars]
 
-    start = -1
-    for i, line in enumerate(lines):
-        ln = _norm_match_text(line)
-        if ln and (ln == name_norm or ln.startswith(name_norm + " ") or name_norm in ln):
-            start = i
-            break
-    if start < 0:
+    matches = [i for i, line in enumerate(lines) if name_norm in _norm_match_text(line)]
+    if not matches:
         return "\n".join(lines)[:max_chars]
 
     bold_heads = {
         _heading_norm(p) for p in (sec.get("bold_phrases") or []) if _heading_norm(p)
     }
+
+    def _heading_of(line: str) -> str:
+        ln = _norm_match_text(line)
+        for b in bold_heads:
+            if ln == b or ln.startswith(b + " "):
+                return b
+        return ""
+
+    # Walkthrough guides list each achievement on its own timestamped line.
+    # Return only the entry blocks for this achievement, never neighbouring ones.
+    entry_starts = [i for i in matches if _is_entry_line(lines[i])]
+    if entry_starts:
+        blocks: list[str] = []
+        seen_lines: set[str] = set()
+        for start in entry_starts:
+            block = [lines[start]]
+            total = len(lines[start])
+            j = start + 1
+            while j < len(lines):
+                line = lines[j]
+                head = _heading_of(line)
+                is_label = bool(head) and head in _HEADING_LABELS
+                starts_new_entry = _is_entry_line(line) or bool(_ENTRY_START_RE.match(line))
+                if starts_new_entry or (head and not is_label):
+                    break
+                if total + len(line) > max_chars:
+                    break
+                key = _norm_match_text(line)
+                if key and key not in seen_lines:
+                    block.append(line)
+                    seen_lines.add(key)
+                    total += len(line) + 1
+                j += 1
+            blocks.append("\n".join(block))
+        merged = "\n".join(blocks).strip()
+        if merged:
+            return merged[:max_chars]
+
+    start = matches[0]
     end = start + 1
     total = len(lines[start])
     while end < len(lines):
         line = lines[end]
-        ln = _norm_match_text(line)
-        head = ""
-        for b in bold_heads:
-            if ln == b or ln.startswith(b + " "):
-                head = b
-                break
+        head = _heading_of(line)
         is_label = bool(head) and head in _HEADING_LABELS
-        entry_start = bool(_ENTRY_START_RE.match(line)) or bool(
-            head and _ENTRY_START_RE.match(head)
-        )
+        entry_start = _is_entry_line(line) or bool(_ENTRY_START_RE.match(line))
         # Stop before the next achievement/collectible block (but keep the
         # current achievement's "Subchapter:", "Note", "MISSABLE" labels).
-        if (head or entry_start) and not is_label and ln != name_norm:
+        if (head or entry_start) and not is_label and name_norm not in _norm_match_text(line):
             break
         if total + len(line) > max_chars:
             break
