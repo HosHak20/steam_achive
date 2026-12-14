@@ -210,6 +210,52 @@ def _strip_code_fences(text: str) -> str:
     return t.strip()
 
 
+_MD_FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*$", re.MULTILINE)
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_MD_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]*", re.MULTILINE)
+_MD_BULLET_RE = re.compile(r"^([ \t]*)[-*+][ \t]+", re.MULTILINE)
+_MD_QUOTE_RE = re.compile(r"^[ \t]{0,3}>[ \t]?", re.MULTILINE)
+_MD_RULE_RE = re.compile(r"^[ \t]{0,3}(?:-{3,}|\*{3,}|_{3,})[ \t]*$", re.MULTILINE)
+_MD_BOLD_RE = re.compile(r"(?<![\w*])\*\*([^\n]+?)\*\*(?![\w*])")
+_MD_UNDER_RE = re.compile(r"(?<![\w_])__([^\n]+?)__(?![\w_])")
+_MD_ITALIC_STAR_RE = re.compile(r"(?<![\w*])\*([^*\n]+?)\*(?![\w*])")
+_MD_ITALIC_UNDER_RE = re.compile(r"(?<![\w_])_([^_\n]+?)_(?![\w_])")
+_MD_CODE_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+_MD_ESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!>~])")
+
+
+def _plain_text(text: str) -> str:
+    """Turn small-model Markdown into readable plain text for the UI.
+
+    Steam guides are shown with ``textContent``, so Markdown markers would be
+    printed literally. Normalize headings, bold/italic, code, links and bullets
+    while keeping numbered steps and line breaks.
+    """
+    t = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    t = _MD_FENCE_RE.sub("", t)
+    t = _MD_IMAGE_RE.sub(lambda m: m.group(1) or "", t)
+    t = _MD_LINK_RE.sub(
+        lambda m: m.group(1).strip() or m.group(2).strip(), t
+    )
+    t = _MD_HEADING_RE.sub("", t)
+    t = _MD_RULE_RE.sub("", t)
+    t = _MD_QUOTE_RE.sub("", t)
+    t = _MD_BULLET_RE.sub(lambda m: m.group(1) + "• ", t)
+    for pattern in (
+        _MD_BOLD_RE, _MD_UNDER_RE, _MD_ITALIC_STAR_RE,
+        _MD_ITALIC_UNDER_RE, _MD_CODE_RE,
+    ):
+        t = pattern.sub(r"\1", t)
+    t = _MD_ESCAPE_RE.sub(r"\1", t)
+    lines = [line.rstrip() for line in t.split("\n")]
+    out: list[str] = []
+    for line in lines:
+        if line or (out and out[-1]):
+            out.append(line)
+    return "\n".join(out).strip()
+
+
 async def normalize_guide(
     *,
     game_name: str,
@@ -243,8 +289,9 @@ SOURCE TEXT:
 {text}
 
 Task: produce a clean {lang} guide for unlocking this achievement.
+Write PLAIN TEXT only, no Markdown: no #, no ** or *, no backticks, no code fences, no link syntax. Use "1." for steps and "- " for short bullet lists; keep line breaks.
 Return STRICT JSON with keys:
-- \"guide\": string (markdown, short intro + numbered steps + notes/warnings if present in source)
+- \"guide\": string (short intro + numbered steps + notes/warnings if present in source)
 - \"short\": string (one-sentence summary)
 No extra keys, no code fences."""
 
@@ -275,8 +322,8 @@ No extra keys, no code fences."""
         # model sometimes returns plain text; accept it as guide body
         obj = {"guide": msg, "short": ""}
 
-    guide = str((obj.get("guide") or "")).strip()
-    short = str((obj.get("short") or "")).strip()
+    guide = _plain_text(obj.get("guide") or "")
+    short = " ".join(_plain_text(obj.get("short") or "").split())
     if not guide:
         return None
     # safety: don't return a hallucinated giant wall
@@ -419,9 +466,9 @@ NUMBERED SOURCES:
 
 Task: write one clean guide for unlocking this achievement using ONLY the sources above.
 Write the final guide in {lang}. If the sources are in another language, translate the meaning into {lang} without adding or changing facts.
-Format: markdown with a one-sentence summary, then numbered steps (max 8), then a short Notes section only if the sources contain warnings. Do not repeat one step per collectible; summarize and refer to the source list.
+Format: PLAIN TEXT only, no Markdown: no #, no ** or *, no backticks, no code fences, no link syntax or tables. Write a one-sentence summary, then numbered steps (max 8) starting with "1.", then a short Notes section only if the sources contain warnings. Do not repeat one step per collectible; summarize and refer to the source list.
 Return STRICT JSON with keys:
-- "guide": string (markdown as described above)
+- "guide": string (plain text as described above)
 - "short": string (one-sentence summary)
 No extra keys, no code fences."""
 
@@ -494,6 +541,9 @@ No extra keys, no code fences."""
                 used_clean.append(n)
 
     guide = _dedupe_numbered_blocks(guide)
+    guide = _plain_text(guide)
+    short = " ".join(_plain_text(short).split())
+    missing = " ".join(_plain_text(missing).split())
     guide = guide[:8000]
     short = short[:500]
     missing = missing[:500]
@@ -509,3 +559,93 @@ No extra keys, no code fences."""
     else:
         out["guide_en"] = guide
     return out
+
+
+async def translate_to_russian(
+    *,
+    text: str,
+    game_name: str = "",
+    achievement_name: str = "",
+) -> dict | None:
+    """Translate an existing guide to Russian with the local LLM (manual only).
+
+    The result is a reviewable draft: the caller decides whether to apply it.
+    Facts and step order are preserved; Markdown is not used.
+    """
+    src = str(text or "").strip()
+    if not src:
+        return None
+    src = src[: max(500, int(config.GUIDE_AI_MAX_CHARS))]
+    system = (
+        "You translate Steam achievement guides from English into Russian. "
+        "Keep every fact, number, item name, location and step order. Do not add, "
+        "omit or invent details. If a term is an exact in-game UI name, you may "
+        "keep it in English in parentheses after the Russian translation. "
+        "Write PLAIN TEXT only, no Markdown: no #, no ** or *, no backticks, no "
+        "code fences, no link syntax. Use \"1.\" for steps and \"- \" for bullets."
+    )
+    user = f"""Game: {game_name or 'n/a'}
+Achievement: {achievement_name or 'n/a'}
+
+SOURCE TEXT:
+{src}
+
+Task: translate the whole source text into Russian without changing its meaning.
+Return STRICT JSON with keys:
+- "guide": string (full translated guide, plain text)
+- "short": string (one-sentence Russian summary)
+No extra keys, no code fences."""
+
+    model = config.OLLAMA_LLM_MODEL or "qwen2.5:1.5b-instruct"
+    data = await _post(
+        "/api/chat",
+        {
+            "model": model,
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.15, "top_p": 0.9, "repeat_penalty": 1.1,
+                        "num_predict": 1200},
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        },
+        timeout=max(60.0, config.OLLAMA_TIMEOUT),
+    )
+    if not data:
+        return None
+    msg = ((data.get("message") or {}).get("content")) or data.get("response") or ""
+    msg = _strip_code_fences(str(msg))
+    if not msg:
+        return None
+    obj: dict | None = None
+    try:
+        parsed = json.loads(msg)
+        if isinstance(parsed, dict):
+            obj = parsed
+    except Exception:
+        obj = None
+    if obj is None:
+        guide = _extract_json_text_field(msg, "guide")
+        short = _extract_json_text_field(msg, "short")
+        if not guide:
+            guide = re.sub(r'^\s*\{?\s*"guide"\s*:\s*"?', "", msg).strip()
+            guide = re.sub(r'"?\s*\}?\s*$', "", guide).strip()
+            short = _first_sentence(guide)
+    else:
+        guide = str((obj.get("guide") or "")).strip()
+        short = str((obj.get("short") or "")).strip()
+        if not guide:
+            guide = _extract_json_text_field(msg, "guide")
+
+    guide = _plain_text(guide)
+    short = " ".join(_plain_text(short).split())
+    if not guide:
+        return None
+    return {
+        "guide": guide[:12000],
+        "short": short[:500],
+        "model": model,
+        "language": "ru",
+        "guide_ru": guide[:12000],
+    }

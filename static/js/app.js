@@ -515,6 +515,8 @@
       refetchBtn.disabled = !!a._guideLoading;
       refetchBtn.textContent = a._guideLoading ? 'Ищем…' : '↻ Переискать гайд';
     }
+    const translateBtn = $('#btn-translate-guide');
+    if (translateBtn) translateBtn.disabled = !!a._guideLoading;
 
     $('#edit-guide-ru') && ($('#edit-guide-ru').value = a.guide_ru || '');
     $('#edit-guide-en') && ($('#edit-guide-en').value = a.guide_en || '');
@@ -859,6 +861,65 @@
       toast(e.message || 'Ошибка AI-сборки', true);
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = '✨ Собрать гайд (ИИ)'; }
+      const translateBtn = $('#btn-translate-guide');
+      if (translateBtn) translateBtn.disabled = false;
+    }
+  };
+
+  window.translateGuideToRussian = async function translateGuideToRussian() {
+    if (!currentAchievement) return;
+    const a = currentAchievement;
+    // Prefer an English source; an English AI draft can be translated too.
+    let source = (a.guide_en || '').trim();
+    if (currentAIGuide && currentAIGuide.language === 'en' && currentAIGuide.guide) {
+      source = currentAIGuide.guide;
+    }
+    if (!source) source = (a.guide_ru || '').trim();
+    if (!source) { toast('Нет текста гайда для перевода', true); return; }
+    const cyr = (source.match(/[А-Яа-яЁё]/g) || []).length;
+    const lat = (source.match(/[A-Za-z]/g) || []).length;
+    if (!lat || cyr > lat) {
+      toast('Похоже, гайд уже на русском — перевод не нужен', true);
+      return;
+    }
+
+    const btn = $('#btn-translate-guide');
+    const aiBtn = $('#btn-ai-guide');
+    const refetchBtn = $('#btn-refetch-guide');
+    const wrap = $('#m-ai-guide-wrap');
+    const textEl = $('#m-ai-guide-text');
+    const statusEl = $('#m-ai-guide-status');
+    const modelEl = $('#m-ai-guide-model');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Перевожу...'; }
+    if (aiBtn) aiBtn.disabled = true;
+    if (refetchBtn) refetchBtn.disabled = true;
+    if (wrap) wrap.classList.remove('hidden');
+    if (statusEl) statusEl.textContent = 'Перевожу гайд на русский... (на CPU может занять 10–60 сек)';
+    if (textEl) textEl.textContent = '';
+    if (modelEl) modelEl.textContent = '';
+
+    try {
+      const r = await postJSON('/api/achievement/guide/translate', {
+        appid: window.__GAME__.appid,
+        apiName: a.api_name,
+        text: source,
+      });
+      currentAIGuide = r;
+      if (textEl) textEl.textContent = r.guide || '(пустой ответ)';
+      if (modelEl) modelEl.textContent = r.model ? ('· ' + r.model) : '';
+      if (statusEl) {
+        statusEl.textContent = r.short
+          ? ('Перевод готов: ' + r.short)
+          : 'Перевод готов. Проверьте факты и примените вручную.';
+      }
+      toast('Перевод готов');
+    } catch (e) {
+      if (statusEl) statusEl.textContent = 'Ошибка: ' + (e.message || 'не удалось перевести гайд');
+      toast(e.message || 'Ошибка перевода', true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '🇷🇺 Перевести на русский'; }
+      if (aiBtn) aiBtn.disabled = false;
+      if (refetchBtn && a.guide_status !== 'manual') refetchBtn.disabled = false;
     }
   };
 
@@ -888,7 +949,10 @@
       toast('Сначала нажмите «Собрать гайд (ИИ)»', true);
       return;
     }
-    const lang = currentGuideTab === 'en' ? 'en' : 'ru';
+    const draftLang = currentAIGuide.language;
+    const lang = draftLang === 'en' || draftLang === 'ru'
+      ? draftLang
+      : (currentGuideTab === 'en' ? 'en' : 'ru');
     window.applyAIGuide(lang);
     await window.saveGuideManual();
   };

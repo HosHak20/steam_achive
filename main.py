@@ -846,6 +846,70 @@ async def api_achievement_guide_ai(request: Request):
     return JSONResponse(payload)
 
 
+@app.post("/api/achievement/guide/translate")
+async def api_achievement_guide_translate(request: Request):
+    """Manual translation of the current guide text into Russian (local LLM)."""
+    user = require_user(request)
+    if not user:
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    appid = int(body.get("appid") or 0)
+    api_name = str(body.get("apiName") or "").strip()
+    if not appid or not api_name:
+        return JSONResponse({"error": "appid and apiName required"}, status_code=400)
+
+    from services import guide_ai
+    if not guide_ai.enabled():
+        return JSONResponse({"error": "Локальная AI (Ollama) не настроена. Укажите OLLAMA_URL и модель."}, status_code=503)
+
+    source_text = str(body.get("text") or "").strip()
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT g.name AS game_name, a.display_name,
+                   m.guide_ru, m.guide_en, m.guide_source, m.guide_url
+            FROM achievements a
+            JOIN games g ON g.user_id=a.user_id AND g.appid=a.appid AND g.is_wishlist=0
+            LEFT JOIN achievement_meta m ON m.user_id=a.user_id AND m.appid=a.appid AND m.api_name=a.api_name
+            WHERE a.user_id=? AND a.appid=? AND a.api_name=?
+            """,
+            (user["id"], appid, api_name),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return JSONResponse({"error": "Achievement not found"}, status_code=404)
+    row = dict(row)
+    if not source_text:
+        source_text = (row.get("guide_en") or "").strip() or (row.get("guide_ru") or "").strip()
+    if not source_text:
+        return JSONResponse({"error": "Нет текста гайда для перевода."}, status_code=400)
+
+    result = await guide_ai.translate_to_russian(
+        text=source_text,
+        game_name=row.get("game_name") or "",
+        achievement_name=row.get("display_name") or api_name,
+    )
+    if not result:
+        return JSONResponse({"error": "AI не смог перевести гайд (модель недоступна или вернула пустой ответ)."}, status_code=503)
+    return JSONResponse({
+        "ok": True,
+        "language": "ru",
+        "guide": result.get("guide") or "",
+        "short": result.get("short") or "",
+        "model": result.get("model") or "",
+        "guide_ru": result.get("guide_ru") or "",
+        "guide_en": "",
+        "sources": [],
+    })
+
+
 @app.post("/game/{appid}/refresh-dlc")
 async def game_refresh_dlc(request: Request, appid: int):
     """Fetch missing DLC names from the Store API (cached, rate-limited)."""

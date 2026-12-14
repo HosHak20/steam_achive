@@ -236,8 +236,9 @@
 
         <div class="ai-guide-actions">
           <button class="btn btn-ghost btn-small" id="btn-refetch-guide" title="Проигнорировать кэш и найти гайд заново" onclick="retryGuide()">↻ Переискать гайд</button>
+          <button class="btn btn-ghost btn-small" id="btn-translate-guide" title="Перевести гайд на русский через локальную модель" onclick="translateGuideToRussian()">🇷🇺 Перевести на русский</button>
           <button class="btn btn-ghost btn-small" id="btn-ai-guide" onclick="improveGuideWithAI()">✨ Собрать гайд (ИИ)</button>
-          <span class="muted small">«Переискать гайд» обновляет закэшированный результат. Локальная модель соберёт один гайд из нескольких найденных источников (без авто-сохранения).</span>
+          <span class="muted small">«Переискать гайд» обновляет закэшированный результат. Локальная модель переведёт гайд или соберёт один из нескольких источников (без авто-сохранения).</span>
         </div>
         <div id="m-ai-guide-wrap" class="ai-guide-draft hidden">
           <div class="ai-guide-draft-head">
