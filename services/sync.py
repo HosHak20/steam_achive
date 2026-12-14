@@ -758,7 +758,9 @@ async def fetch_guide_for_achievement(user_id: int, appid: int, api_name: str, f
 
     Returns a cached guide when present. Otherwise searches the web once and
     reports a human-readable reason if nothing was found. Repeated failures are
-    throttled by GUIDE_RETRY_HOURS; ``force=True`` (the retry button) bypasses it.
+    throttled by GUIDE_RETRY_HOURS; ``force=True`` (the re-search button)
+    bypasses that throttle and the short-lived in-memory Steam caches, even
+    when a cached guide already exists. Manual guides are never replaced.
     """
     ensure_schema()
     conn = get_conn()
@@ -820,6 +822,7 @@ async def fetch_guide_for_achievement(user_id: int, appid: int, api_name: str, f
                 game_name=game["name"],
                 achievement_name=row.get("display_name") or api_name,
                 achievement_description=row.get("description") or "",
+                fresh=force,
             )
             shots = await _cache_guide_screenshots(client, appid, res.get("screenshots") or [])
 

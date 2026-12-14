@@ -1192,12 +1192,18 @@ async def find_guide_for_achievement(
     achievement_name: str,
     achievement_description: str,
     cache: dict | None = None,
+    fresh: bool = False,
 ) -> dict:
     """Find a guide + lifehacks for one achievement (fast parser path).
 
     Used by the bulk "refresh all guides" action and as an AI fallback.
+    ``fresh=True`` ignores the short-lived in-process Steam caches as well, so
+    the explicit "re-search" button really fetches sources again.
     """
     result = _empty_guide_result()
+    if fresh:
+        _guides_cache.pop(appid, None)
+        _guide_detail_cache.clear()
     cache = cache if cache is not None else {}
     try:
         candidates, reasons = await _collect_candidates(

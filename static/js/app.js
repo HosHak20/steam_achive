@@ -504,9 +504,16 @@
         const label = a.guide_status === 'error'
           ? (reason ? 'Ошибка поиска: ' + escapeHtml(reason) : 'Ошибка поиска гайда.')
           : (reason ? 'Гайд не найден: ' + escapeHtml(reason) : 'Источник: не найден.');
-        srcEl.innerHTML = label +
-          ' <button class="btn btn-ghost btn-small" onclick="retryGuide()">Повторить поиск</button>';
+        srcEl.innerHTML = label;
       }
+    }
+
+    const refetchBtn = $('#btn-refetch-guide');
+    if (refetchBtn) {
+      // A hand-written guide is never overwritten by an automatic re-search.
+      refetchBtn.classList.toggle('hidden', a.guide_status === 'manual');
+      refetchBtn.disabled = !!a._guideLoading;
+      refetchBtn.textContent = a._guideLoading ? 'Ищем…' : '↻ Переискать гайд';
     }
 
     $('#edit-guide-ru') && ($('#edit-guide-ru').value = a.guide_ru || '');
@@ -790,6 +797,8 @@
       currentAchievement.guide_en = payload.guideEn;
       currentAchievement.guide_source = payload.guideSource;
       currentAchievement.guide_url = payload.guideUrl;
+      currentAchievement.guide_status = 'manual';
+      currentAchievement.guide_reason = 'Гайд заполнен вручную.';
       renderGuide(currentAchievement);
       toast('Гайд сохранён');
     } catch (e) { toast(e.message || 'Ошибка сохранения гайда', true); }

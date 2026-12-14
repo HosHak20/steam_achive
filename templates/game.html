@@ -235,8 +235,9 @@
         <div id="m-guide-source" class="muted small" style="margin-top:8px;"></div>
 
         <div class="ai-guide-actions">
+          <button class="btn btn-ghost btn-small" id="btn-refetch-guide" title="Проигнорировать кэш и найти гайд заново" onclick="retryGuide()">↻ Переискать гайд</button>
           <button class="btn btn-ghost btn-small" id="btn-ai-guide" onclick="improveGuideWithAI()">✨ Собрать гайд (ИИ)</button>
-          <span class="muted small">Локальная модель соберёт один гайд из нескольких найденных источников (без авто-сохранения).</span>
+          <span class="muted small">«Переискать гайд» обновляет закэшированный результат. Локальная модель соберёт один гайд из нескольких найденных источников (без авто-сохранения).</span>
         </div>
         <div id="m-ai-guide-wrap" class="ai-guide-draft hidden">
           <div class="ai-guide-draft-head">
