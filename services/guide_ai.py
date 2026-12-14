@@ -574,6 +574,20 @@ No extra keys, no code fences."""
     return out
 
 
+def _translation_models() -> list[str]:
+    """Translation model first, then the fast synthesis model as a fallback."""
+    models: list[str] = []
+    for name in (
+        getattr(config, "OLLAMA_TRANSLATE_MODEL", ""),
+        config.OLLAMA_LLM_MODEL,
+        "qwen2.5:1.5b-instruct",
+    ):
+        model = str(name or "").strip()
+        if model and model not in models:
+            models.append(model)
+    return models
+
+
 async def translate_to_russian(
     *,
     text: str,
@@ -588,19 +602,13 @@ async def translate_to_russian(
     src = str(text or "").strip()
     if not src:
         return None
-    src = src[: max(500, int(config.GUIDE_AI_MAX_CHARS))]
+    # Large guides would make CPU translation too slow; keep it within the budget.
+    src = src[: max(500, min(int(config.GUIDE_AI_MAX_CHARS), 6000))]
     system = (
-        "You translate Steam achievement guides from English into natural Russian. "
+        "You are a translator. Translate the SOURCE TEXT from English into Russian. "
         "Keep every fact, number, item name, location and step order. Do not add, "
-        "omit or invent details. Write only Russian (Latin is allowed for exact "
-        "in-game names); NEVER output Chinese or other non-Russian scripts. "
-        "Glossary: \"MISSABLE\" -> \"Можно пропустить\"; \"Chapter\" -> \"Глава\"; "
-        "\"Sub-chapter\" -> \"Подглава\"; \"Flower\" -> \"Цветок\"; "
-        "\"secret chest\" -> \"секретный сундук\"; \"souvenir\" -> \"сувенир\". "
-        "If a term is an exact in-game UI name, keep it in English in parentheses "
-        "after the Russian translation. Write PLAIN TEXT only, no Markdown: no #, "
-        "no ** or *, no backticks, no code fences, no link syntax. Use \"1.\" for "
-        "steps and \"- \" for bullets."
+        "remove or invent details. The value of \"guide\" MUST be fully in Russian. "
+        "Do not copy English sentences. Plain text only, no Markdown."
     )
     user = f"""Game: {game_name or 'n/a'}
 Achievement: {achievement_name or 'n/a'}
@@ -608,63 +616,65 @@ Achievement: {achievement_name or 'n/a'}
 SOURCE TEXT:
 {src}
 
-Task: translate the whole source text into Russian without changing its meaning.
-Terminology: "MISSABLE" = "Можно пропустить"; "throughout the entire game" = "на протяжении всей игры"; "can be collected" = "можно собрать"; "Note" = "Примечание".
-Return STRICT JSON with keys:
-- "guide": string (full translated guide, plain text)
-- "short": string (one-sentence Russian summary)
-No extra keys, no code fences."""
+Return JSON only: {{"guide": "Russian translation", "short": "Russian summary"}}.
+The guide value must be a complete Russian translation of the source text."""
 
-    model = config.OLLAMA_LLM_MODEL or "qwen2.5:1.5b-instruct"
-    data = await _post(
-        "/api/chat",
-        {
-            "model": model,
-            "stream": False,
-            "format": "json",
-            "options": {"temperature": 0.15, "top_p": 0.9, "repeat_penalty": 1.1,
-                        "num_predict": 1200},
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        },
-        timeout=max(60.0, config.OLLAMA_TIMEOUT),
-    )
-    if not data:
-        return None
-    msg = ((data.get("message") or {}).get("content")) or data.get("response") or ""
-    msg = _strip_code_fences(str(msg))
-    if not msg:
-        return None
-    obj: dict | None = None
-    try:
-        parsed = json.loads(msg)
-        if isinstance(parsed, dict):
-            obj = parsed
-    except Exception:
-        obj = None
-    if obj is None:
-        guide = _extract_json_text_field(msg, "guide")
-        short = _extract_json_text_field(msg, "short")
-        if not guide:
-            guide = re.sub(r'^\s*\{?\s*"guide"\s*:\s*"?', "", msg).strip()
-            guide = re.sub(r'"?\s*\}?\s*$', "", guide).strip()
-            short = _first_sentence(guide)
-    else:
-        guide = str((obj.get("guide") or "")).strip()
-        short = str((obj.get("short") or "")).strip()
-        if not guide:
+    for model in _translation_models():
+        data = await _post(
+            "/api/chat",
+            {
+                "model": model,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0.1, "top_p": 0.9, "repeat_penalty": 1.1,
+                            "num_predict": 1200},
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+            },
+            timeout=max(60.0, config.OLLAMA_TIMEOUT),
+        )
+        if not data:
+            continue
+        msg = ((data.get("message") or {}).get("content")) or data.get("response") or ""
+        msg = _strip_code_fences(str(msg))
+        if not msg:
+            continue
+        obj: dict | None = None
+        try:
+            parsed = json.loads(msg)
+            if isinstance(parsed, dict):
+                obj = parsed
+        except Exception:
+            obj = None
+        if obj is None:
             guide = _extract_json_text_field(msg, "guide")
+            short = _extract_json_text_field(msg, "short")
+            if not guide:
+                guide = re.sub(r'^\s*\{?\s*"guide"\s*:\s*"?', "", msg).strip()
+                guide = re.sub(r'"?\s*\}?\s*$', "", guide).strip()
+                short = _first_sentence(guide)
+        else:
+            guide = str((obj.get("guide") or "")).strip()
+            short = str((obj.get("short") or "")).strip()
+            if not guide:
+                guide = _extract_json_text_field(msg, "guide")
 
-    guide = _plain_text(guide)
-    short = " ".join(_plain_text(short).split())
-    if not guide:
-        return None
-    return {
-        "guide": guide[:12000],
-        "short": short[:500],
-        "model": model,
-        "language": "ru",
-        "guide_ru": guide[:12000],
-    }
+        guide = _plain_text(guide)
+        short = " ".join(_plain_text(short).split())
+        if not guide:
+            continue
+        # Small models sometimes return the source unchanged. Try the next model.
+        if is_mostly_english(guide):
+            log.info("translation model %s returned English; trying fallback", model)
+            continue
+        return {
+            "guide": guide[:12000],
+            "short": short[:500],
+            "model": model,
+            "language": "ru",
+            "guide_ru": guide[:12000],
+        }
+    log.warning("translation failed with models: %s", ", ".join(_translation_models()))
+    return None

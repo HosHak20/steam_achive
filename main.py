@@ -904,6 +904,8 @@ async def api_achievement_guide_translate(request: Request):
     )
     if not result:
         return JSONResponse({"error": "AI не смог перевести гайд (модель недоступна или вернула пустой ответ)."}, status_code=503)
+    if guide_ai.is_mostly_english(result.get("guide") or ""):
+        return JSONResponse({"error": "Модель вернула английский текст вместо перевода. Попробуйте ещё раз."}, status_code=503)
     return JSONResponse({
         "ok": True,
         "language": "ru",

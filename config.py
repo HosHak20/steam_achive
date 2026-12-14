@@ -40,6 +40,9 @@ GUIDE_RETRY_HOURS = float(os.getenv("GUIDE_RETRY_HOURS", "6"))
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "bge-m3").strip()
 OLLAMA_LLM_MODEL = os.getenv("OLLAMA_LLM_MODEL", "qwen2.5:1.5b-instruct").strip()
+# Translation needs better language fidelity than the fast 1.5B synthesis model.
+# Override with a smaller model if CPU speed matters more than translation quality.
+OLLAMA_TRANSLATE_MODEL = os.getenv("OLLAMA_TRANSLATE_MODEL", "qwen2.5vl:7b").strip()
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
 GUIDE_AI_MAX_CHARS = int(os.getenv("GUIDE_AI_MAX_CHARS", "12000"))
 # Multi-source synthesis (manual button): combine several guides into one.
