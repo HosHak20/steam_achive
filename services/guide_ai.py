@@ -233,6 +233,9 @@ def _plain_text(text: str) -> str:
     while keeping numbered steps and line breaks.
     """
     t = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    # Small multilingual models sometimes leak Chinese tokens into Russian text.
+    t = re.sub(r"[\u3400-\u9fff\uf900-\ufaff]+", "", t)
+    t = re.sub(r"[ \t]{2,}", " ", t)
     t = _MD_FENCE_RE.sub("", t)
     t = _MD_IMAGE_RE.sub(lambda m: m.group(1) or "", t)
     t = _MD_LINK_RE.sub(
@@ -577,12 +580,17 @@ async def translate_to_russian(
         return None
     src = src[: max(500, int(config.GUIDE_AI_MAX_CHARS))]
     system = (
-        "You translate Steam achievement guides from English into Russian. "
+        "You translate Steam achievement guides from English into natural Russian. "
         "Keep every fact, number, item name, location and step order. Do not add, "
-        "omit or invent details. If a term is an exact in-game UI name, you may "
-        "keep it in English in parentheses after the Russian translation. "
-        "Write PLAIN TEXT only, no Markdown: no #, no ** or *, no backticks, no "
-        "code fences, no link syntax. Use \"1.\" for steps and \"- \" for bullets."
+        "omit or invent details. Write only Russian (Latin is allowed for exact "
+        "in-game names); NEVER output Chinese or other non-Russian scripts. "
+        "Glossary: \"MISSABLE\" -> \"Можно пропустить\"; \"Chapter\" -> \"Глава\"; "
+        "\"Sub-chapter\" -> \"Подглава\"; \"Flower\" -> \"Цветок\"; "
+        "\"secret chest\" -> \"секретный сундук\"; \"souvenir\" -> \"сувенир\". "
+        "If a term is an exact in-game UI name, keep it in English in parentheses "
+        "after the Russian translation. Write PLAIN TEXT only, no Markdown: no #, "
+        "no ** or *, no backticks, no code fences, no link syntax. Use \"1.\" for "
+        "steps and \"- \" for bullets."
     )
     user = f"""Game: {game_name or 'n/a'}
 Achievement: {achievement_name or 'n/a'}
@@ -591,6 +599,7 @@ SOURCE TEXT:
 {src}
 
 Task: translate the whole source text into Russian without changing its meaning.
+Terminology: "MISSABLE" = "Можно пропустить"; "throughout the entire game" = "на протяжении всей игры"; "can be collected" = "можно собрать"; "Note" = "Примечание".
 Return STRICT JSON with keys:
 - "guide": string (full translated guide, plain text)
 - "short": string (one-sentence Russian summary)
