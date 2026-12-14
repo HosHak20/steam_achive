@@ -853,6 +853,7 @@
           parts.push('Источников: ' + r.sources.length + '.');
         }
         if (r.missing) parts.push('Не хватает: ' + r.missing);
+        if (r.language_note) parts.push(r.language_note);
         statusEl.textContent = parts.join(' ');
       }
       toast('AI-черновик готов');

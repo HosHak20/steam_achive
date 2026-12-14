@@ -259,10 +259,8 @@ def _plain_text(text: str) -> str:
     return "\n".join(out).strip()
 
 
-def _needs_russian_translation(text: str, language: str) -> bool:
-    """Small models often ignore the requested language; detect English output."""
-    if not str(language).lower().startswith("ru"):
-        return False
+def is_mostly_english(text: str) -> bool:
+    """Detect when a small model ignored the requested Russian output language."""
     t = str(text or "")
     latin = len(re.findall(r"[A-Za-z]", t))
     cyrillic = len(re.findall(r"[А-Яа-яЁё]", t))
@@ -343,14 +341,6 @@ No extra keys, no code fences."""
     # safety: don't return a hallucinated giant wall
     guide = guide[:8000]
     short = short[:500]
-    if _needs_russian_translation(guide, language):
-        translated = await translate_to_russian(
-            text=guide, game_name=game_name, achievement_name=achievement_name
-        )
-        if translated:
-            guide = translated["guide"]
-            short = translated["short"] or short
-            model = model + " + translate"
     out = {"guide": guide, "short": short, "model": model}
     if str(language).lower().startswith("ru"):
         out["guide_ru"] = guide
@@ -570,14 +560,6 @@ No extra keys, no code fences."""
     guide = guide[:8000]
     short = short[:500]
     missing = missing[:500]
-    if _needs_russian_translation(guide, language):
-        translated = await translate_to_russian(
-            text=guide, game_name=game_name, achievement_name=achievement_name
-        )
-        if translated:
-            guide = translated["guide"]
-            short = translated["short"] or short
-            model = model + " + translate"
     out = {
         "guide": guide,
         "short": short,

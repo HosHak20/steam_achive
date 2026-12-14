@@ -829,6 +829,10 @@ async def api_achievement_guide_ai(request: Request):
     if not result:
         return JSONResponse({"error": "AI не смог обработать гайд (модель недоступна или вернула пустой ответ)."}, status_code=503)
 
+    language_note = ""
+    if language == "ru" and guide_ai.is_mostly_english(result.get("guide") or ""):
+        language_note = "Ответ модели получился на английском — нажмите «Перевести на русский»."
+
     payload = {
         "ok": True,
         "language": language,
@@ -843,6 +847,8 @@ async def api_achievement_guide_ai(request: Request):
         payload["missing"] = result.get("missing")
     if result.get("used_sources"):
         payload["used_sources"] = result.get("used_sources")
+    if language_note:
+        payload["language_note"] = language_note
     return JSONResponse(payload)
 
 
