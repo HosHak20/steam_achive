@@ -259,6 +259,16 @@ def _plain_text(text: str) -> str:
     return "\n".join(out).strip()
 
 
+def _needs_russian_translation(text: str, language: str) -> bool:
+    """Small models often ignore the requested language; detect English output."""
+    if not str(language).lower().startswith("ru"):
+        return False
+    t = str(text or "")
+    latin = len(re.findall(r"[A-Za-z]", t))
+    cyrillic = len(re.findall(r"[А-Яа-яЁё]", t))
+    return latin >= 20 and cyrillic * 2 < latin
+
+
 async def normalize_guide(
     *,
     game_name: str,
@@ -281,7 +291,8 @@ async def normalize_guide(
         "You rewrite Steam achievement guides. Use ONLY facts from the source text. "
         "Do not invent steps, items, locations, or requirements. "
         "If the source lacks details, say so explicitly. "
-        "Keep it practical and compact."
+        "Keep it practical and compact. "
+        "Answer strictly in the requested language, even when the source text is in another language."
     )
     user = f"""Game: {game_name}
 Achievement: {achievement_name}
@@ -332,6 +343,14 @@ No extra keys, no code fences."""
     # safety: don't return a hallucinated giant wall
     guide = guide[:8000]
     short = short[:500]
+    if _needs_russian_translation(guide, language):
+        translated = await translate_to_russian(
+            text=guide, game_name=game_name, achievement_name=achievement_name
+        )
+        if translated:
+            guide = translated["guide"]
+            short = translated["short"] or short
+            model = model + " + translate"
     out = {"guide": guide, "short": short, "model": model}
     if str(language).lower().startswith("ru"):
         out["guide_ru"] = guide
@@ -458,7 +477,8 @@ async def synthesize_guides(
         "Ignore navigation, ads, comments, and unrelated achievements. "
         "Be concise: at most 8 steps and about 200-250 words. Never repeat the same "
         "instruction for every collectible item; group them and point to the source list. "
-        "Do not repeat identical steps."
+        "Do not repeat identical steps. "
+        "Answer strictly in the requested language, even when all sources are in another language."
     )
     user = f"""Game: {game_name}
 Achievement: {achievement_name}
@@ -468,7 +488,7 @@ NUMBERED SOURCES:
 {joined}
 
 Task: write one clean guide for unlocking this achievement using ONLY the sources above.
-Write the final guide in {lang}. If the sources are in another language, translate the meaning into {lang} without adding or changing facts.
+IMPORTANT: the final answer MUST be in {lang}, even if every source is in English. If the sources are in another language, translate the meaning into {lang} without adding or changing facts.
 Format: PLAIN TEXT only, no Markdown: no #, no ** or *, no backticks, no code fences, no link syntax or tables. Write a one-sentence summary, then numbered steps (max 8) starting with "1.", then a short Notes section only if the sources contain warnings. Do not repeat one step per collectible; summarize and refer to the source list.
 Return STRICT JSON with keys:
 - "guide": string (plain text as described above)
@@ -550,6 +570,14 @@ No extra keys, no code fences."""
     guide = guide[:8000]
     short = short[:500]
     missing = missing[:500]
+    if _needs_russian_translation(guide, language):
+        translated = await translate_to_russian(
+            text=guide, game_name=game_name, achievement_name=achievement_name
+        )
+        if translated:
+            guide = translated["guide"]
+            short = translated["short"] or short
+            model = model + " + translate"
     out = {
         "guide": guide,
         "short": short,
