@@ -96,6 +96,14 @@ def _migrate(conn):
                 # the normal queries work without UPSERT support.
                 pass
 
+    ach_cols = _table_columns(conn, "achievements")
+    if ach_cols and "new_since" not in ach_cols:
+        conn.execute("ALTER TABLE achievements ADD COLUMN new_since TEXT")
+
+    snap_cols = _table_columns(conn, "progress_snapshots")
+    if snap_cols and "rarity_pct" not in snap_cols:
+        conn.execute("ALTER TABLE progress_snapshots ADD COLUMN rarity_pct REAL")
+
     game_cols = _table_columns(conn, "games")
     if game_cols and "store_price" not in game_cols:
         # Reserved for future use; kept explicit so older DBs stay compatible.
@@ -161,6 +169,7 @@ def init_db():
             unlock_time INTEGER,
             unachievable INTEGER NOT NULL DEFAULT 0,
             unachievable_reason TEXT,
+            new_since TEXT,
             updated_at TEXT NOT NULL DEFAULT (datetime('now')),
             PRIMARY KEY (user_id, appid, api_name),
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -205,6 +214,7 @@ def init_db():
             total_games INTEGER NOT NULL DEFAULT 0,
             completed_games INTEGER NOT NULL DEFAULT 0,
             avg_completion REAL NOT NULL DEFAULT 0,
+            rarity_pct REAL,
             almost_ready INTEGER NOT NULL DEFAULT 0,
             total_unlocked INTEGER NOT NULL DEFAULT 0,
             total_achievable INTEGER NOT NULL DEFAULT 0,
@@ -231,6 +241,23 @@ def init_db():
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
+        /* Public profile tokens are separate from per-achievement checklist links. */
+        CREATE TABLE IF NOT EXISTS profile_share_links (
+            token TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        /* Global achievement rarity from Steam (not user-specific). */
+        CREATE TABLE IF NOT EXISTS achievement_rarity (
+            appid INTEGER NOT NULL,
+            api_name TEXT NOT NULL,
+            percent REAL,
+            cached_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (appid, api_name)
+        );
+
         /* DLC metadata + heuristic achievement association.
            owned: 1 = detected/owned, 0 = likely not owned, NULL = unknown. */
         CREATE TABLE IF NOT EXISTS game_dlc (
@@ -253,6 +280,8 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_meta_user_app ON achievement_meta(user_id, appid);
         CREATE INDEX IF NOT EXISTS idx_snapshots_user_date ON progress_snapshots(user_id, snapshot_date);
         CREATE INDEX IF NOT EXISTS idx_game_dlc_user_app ON game_dlc(user_id, appid);
+        CREATE INDEX IF NOT EXISTS idx_rarity_app ON achievement_rarity(appid);
+        CREATE INDEX IF NOT EXISTS idx_profile_share_user ON profile_share_links(user_id);
         """)
         _migrate(conn)
     _schema_ready = True

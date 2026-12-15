@@ -8,7 +8,7 @@ import httpx
 
 import config
 from db import get_conn, ensure_schema, is_schema_error, is_locked_error
-from utils import now_iso, today_str, days_since, safe_json_loads
+from utils import now_iso, today_str, days_since, safe_json_loads, weighted_parts
 from services import steam, store, hltb, guides, dlc
 
 # In-memory sync status per user (one sync per user at a time).
@@ -56,6 +56,40 @@ def _query_schema_retry(conn, sql: str, params: tuple, one: bool = False):
         conn = get_conn()
         cur = conn.execute(sql, params)
         return (cur.fetchone() if one else cur.fetchall()), conn
+
+
+def _cached_rarity(conn, appid: int) -> tuple[dict[str, float], str | None]:
+    rows = conn.execute(
+        "SELECT api_name, percent, cached_at FROM achievement_rarity WHERE appid=?",
+        (appid,),
+    ).fetchall()
+    if not rows:
+        return {}, None
+    result = {str(r["api_name"]): float(r["percent"] or 0) for r in rows}
+    cached_at = max((r["cached_at"] or "" for r in rows), default=None)
+    return result, cached_at or None
+
+
+async def _rarity_for_game(conn, client: httpx.AsyncClient, appid: int, full: bool = False) -> dict[str, float]:
+    """Return global achievement percentages, refreshing the shared cache when stale."""
+    cached, cached_at = _cached_rarity(conn, appid)
+    stale = (not cached_at) or days_since(cached_at) > config.RARITY_CACHE_DAYS
+    if cached and not stale and not full:
+        return cached
+    fresh = await steam.get_global_achievement_percentages(client, appid)
+    if fresh:
+        refreshed_at = now_iso()
+        for api_name, percent in fresh.items():
+            conn.execute("""
+                INSERT INTO achievement_rarity (appid, api_name, percent, cached_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(appid, api_name) DO UPDATE SET
+                    percent=excluded.percent, cached_at=excluded.cached_at
+            """, (appid, str(api_name), float(percent), refreshed_at))
+        conn.commit()
+        return fresh
+    # Steam may return nothing for games without global stats; old data is still useful.
+    return cached
 
 
 def _upsert_game(conn, user_id: int, game: dict, is_wishlist: int = 0):
@@ -139,11 +173,14 @@ def _upsert_achievements(conn, user_id: int, appid: int, schema_achs: list, play
         "SELECT * FROM achievements WHERE user_id=? AND appid=?", (user_id, appid)
     ).fetchall()
     existing = {row["api_name"]: dict(row) for row in existing_rows}
+    # Only flag achievements that appear after the game already had a baseline.
+    new_names = (set(s.get("name") for s in schema_achs if s.get("name")) - set(existing)) if existing else set()
 
     total = 0
     unlocked = 0
     achievable_total = 0
     unlocked_achievable = 0
+    new_count = 0
     seen_api_names: set[str] = set()
 
     for s in schema_achs:
@@ -161,6 +198,9 @@ def _upsert_achievements(conn, user_id: int, appid: int, schema_achs: list, play
             unlock_time = prev.get("unlock_time") if prev else None
         unachievable = bool(prev.get("unachievable")) if prev else False
         unach_reason = prev.get("unachievable_reason") if prev else None
+        new_since = now_iso() if api_name in new_names else (prev.get("new_since") if prev else None)
+        if api_name in new_names:
+            new_count += 1
 
         total += 1
         if achieved:
@@ -172,8 +212,8 @@ def _upsert_achievements(conn, user_id: int, appid: int, schema_achs: list, play
 
         conn.execute("""
             INSERT INTO achievements (user_id, appid, api_name, display_name, description, hidden, icon, icon_gray,
-                icon_local, icon_gray_local, achieved, unlock_time, unachievable, unachievable_reason, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                icon_local, icon_gray_local, achieved, unlock_time, unachievable, unachievable_reason, new_since, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, appid, api_name) DO UPDATE SET
                 display_name=excluded.display_name,
                 description=CASE WHEN excluded.description IS NOT NULL AND excluded.description != '' THEN excluded.description ELSE achievements.description END,
@@ -186,6 +226,7 @@ def _upsert_achievements(conn, user_id: int, appid: int, schema_achs: list, play
                 unlock_time=excluded.unlock_time,
                 unachievable=CASE WHEN achievements.unachievable=1 THEN 1 ELSE excluded.unachievable END,
                 unachievable_reason=COALESCE(achievements.unachievable_reason, excluded.unachievable_reason),
+                new_since=COALESCE(excluded.new_since, achievements.new_since),
                 updated_at=excluded.updated_at
         """, (
             user_id, appid, api_name,
@@ -200,6 +241,7 @@ def _upsert_achievements(conn, user_id: int, appid: int, schema_achs: list, play
             unlock_time,
             1 if unachievable else 0,
             unach_reason,
+            new_since,
             now_iso(),
         ))
         conn.execute(
@@ -227,6 +269,7 @@ def _upsert_achievements(conn, user_id: int, appid: int, schema_achs: list, play
         "unlocked": unlocked,
         "achievable_total": achievable_total,
         "unlocked_achievable": unlocked_achievable,
+        "new_count": new_count,
     }
 
 
@@ -312,6 +355,8 @@ def _compute_and_store_snapshot(conn, user_id: int):
     total_unlocked = 0
     total_achievable = 0
     sum_pct = 0.0
+    rarity_done = 0.0
+    rarity_total = 0.0
     for g in games:
         g = dict(g)
         achievable, unlocked_a = _game_progress(g)
@@ -325,20 +370,35 @@ def _compute_and_store_snapshot(conn, user_id: int):
             almost_ready += 1
         total_unlocked += unlocked_a
         total_achievable += achievable
+        rarity_rows = conn.execute(
+            """
+            SELECT a.achieved, a.unachievable, COALESCE(r.percent, 100.0) AS percent
+            FROM achievements a
+            LEFT JOIN achievement_rarity r
+              ON r.appid=a.appid AND r.api_name=a.api_name
+            WHERE a.user_id=? AND a.appid=?
+            """,
+            (user_id, g["appid"]),
+        ).fetchall()
+        done_w, total_w = weighted_parts(rarity_rows)
+        rarity_done += done_w
+        rarity_total += total_w
     avg_completion = (sum_pct / total_games) if total_games > 0 else 0.0
+    rarity_pct = ((rarity_done / rarity_total * 100.0) if rarity_total > 0 else None)
     snap_date = today_str()
     conn.execute("""
-        INSERT INTO progress_snapshots (user_id, snapshot_date, total_games, completed_games, avg_completion, almost_ready, total_unlocked, total_achievable)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO progress_snapshots (user_id, snapshot_date, total_games, completed_games, avg_completion, rarity_pct, almost_ready, total_unlocked, total_achievable)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id, snapshot_date) DO UPDATE SET
             total_games=excluded.total_games,
             completed_games=excluded.completed_games,
             avg_completion=excluded.avg_completion,
+            rarity_pct=excluded.rarity_pct,
             almost_ready=excluded.almost_ready,
             total_unlocked=excluded.total_unlocked,
             total_achievable=excluded.total_achievable
-    """, (user_id, snap_date, total_games, completed_games, avg_completion, almost_ready, total_unlocked, total_achievable))
-    return {"snapshot_date": snap_date, "total_games": total_games, "completed_games": completed_games, "avg_completion": avg_completion}
+    """, (user_id, snap_date, total_games, completed_games, avg_completion, rarity_pct, almost_ready, total_unlocked, total_achievable))
+    return {"snapshot_date": snap_date, "total_games": total_games, "completed_games": completed_games, "avg_completion": avg_completion, "rarity_pct": rarity_pct}
 
 
 async def sync_user(user_id: int, full: bool = False) -> dict:
@@ -348,6 +408,7 @@ async def sync_user(user_id: int, full: bool = False) -> dict:
     user = _get_user(user_id)
     if not user:
         raise ValueError("User not found")
+    ensure_schema()
 
     _set_status(user_id, running=True, phase="starting", message="Starting sync...", progress=0, total=0, done=0, error=None)
     # Run in background so the HTTP request returns immediately and the UI can
@@ -417,6 +478,12 @@ async def _run_sync(user_id: int, user: dict, full: bool):
                     conn.execute("DELETE FROM achievement_meta WHERE user_id=? AND appid=?", (user_id, appid))
                     conn.commit()
                     continue
+
+                # Global rarity is shared between users; refresh only when stale.
+                try:
+                    await _rarity_for_game(conn, client, appid, full=full)
+                except Exception:
+                    pass
 
                 player = await steam.get_player_achievements(client, user["api_key"], user["steam_id"], appid)
                 counts = _upsert_achievements(conn, user_id, appid, schema_achs, player.get("achievements") or [])

@@ -26,6 +26,9 @@ STEAM_API_KEY_DEFAULT = os.getenv("STEAM_API_KEY", "")
 GUIDE_CACHE_DAYS = int(os.getenv("GUIDE_CACHE_DAYS", "7"))
 STORE_CACHE_DAYS = int(os.getenv("STORE_CACHE_DAYS", "3"))
 HLTB_CACHE_DAYS = int(os.getenv("HLTB_CACHE_DAYS", "30"))
+RARITY_CACHE_DAYS = int(os.getenv("RARITY_CACHE_DAYS", "7"))
+# How long an achievement added by a Steam patch keeps the "новое" badge.
+NEW_ACHIEVEMENT_DAYS = int(os.getenv("NEW_ACHIEVEMENT_DAYS", "14"))
 
 # Safety cap for achievements processed per game when refreshing guides.
 GUIDE_MAX_ACHIEVEMENTS_PER_GAME = int(os.getenv("GUIDE_MAX_ACHIEVEMENTS_PER_GAME", "80"))

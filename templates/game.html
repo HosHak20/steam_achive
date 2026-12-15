@@ -17,6 +17,8 @@
       <div class="badges">
         {% if game.now_playing %}<span class="badge badge-blue" id="badge-now-playing">Прохожу сейчас</span>{% endif %}
         {% if (stats.total > 0 and stats.unlocked >= stats.total) or game.manual_completed %}<span class="badge badge-green">100%</span>{% endif %}
+        {% if stats.new_count %}<span class="badge badge-blue" title="Новые достижения с последней синхронизации">Новые: {{ stats.new_count }}</span>{% endif %}
+        {% if stats.remaining_hours is not none and stats.remaining > 0 %}<span class="badge badge-amber" title="Примерная оценка оставшегося времени">~{{ '%.1f'|format(stats.remaining_hours) }} ч до 100%</span>{% endif %}
       </div>
     </div>
     <div class="game-hero-meta muted">
@@ -33,6 +35,10 @@
       {% else %}
         <span>·</span>
         <span>HLTB: <span class="muted">нет данных</span></span>
+      {% endif %}
+      {% if stats.remaining_hours is not none and stats.remaining > 0 %}
+        <span>·</span>
+        <span title="Грубая оценка по текущему темпу">оценка остатка: ~<strong>{{ '%.1f'|format(stats.remaining_hours) }}</strong> ч</span>
       {% endif %}
     </div>
     {% if genres and genres|length %}
@@ -60,6 +66,32 @@
       <button class="btn btn-ghost btn-small" onclick="refreshGuides({{ game.appid }})" id="btn-refresh-guides">Обновить гайды/лайфхаки</button>
       <a class="btn btn-ghost btn-small" href="https://store.steampowered.com/app/{{ game.appid }}" target="_blank" rel="noopener">Steam Store</a>
       <a class="btn btn-ghost btn-small" href="https://steamcommunity.com/stats/{{ game.appid }}/achievements" target="_blank" rel="noopener">Статистика Steam</a>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-header">
+    <div>
+      <h2>Лента разблокировок</h2>
+      <p class="muted">Когда вы получали достижения в этой игре. Строится по локальным датам разблокировки.</p>
+    </div>
+  </div>
+  <div class="unlock-stats">
+    <div class="unlock-stat"><div class="unlock-stat-value" id="unlock-today">0</div><div class="muted small">Сегодня</div></div>
+    <div class="unlock-stat"><div class="unlock-stat-value" id="unlock-week">0</div><div class="muted small">За 7 дней</div></div>
+    <div class="unlock-stat"><div class="unlock-stat-value" id="unlock-total">0</div><div class="muted small">Всего получено</div></div>
+  </div>
+  <div id="unlock-panel" class="unlock-panel">
+    <div>
+      <div class="unlock-subtitle muted small">Активность (последние ~12 недель)</div>
+      <div id="unlock-heatmap" class="unlock-heatmap"></div>
+    </div>
+    <div>
+      <div class="unlock-subtitle muted small">По месяцам</div>
+      <div class="unlock-months-wrap">
+        <canvas id="unlock-months" height="140"></canvas>
+      </div>
     </div>
   </div>
 </section>
@@ -154,7 +186,18 @@
       <p class="muted">Нажмите на достижение, чтобы открыть карточку: гайд (RU/EN), лайфхаки, чек-лист, скриншоты. Гайд ищется автоматически при открытии карточки.</p>
     </div>
     <div class="ach-controls">
+      <label class="filter">
+        <span>Сортировка</span>
+        <select class="input" id="ach-sort" onchange="applyAchFilter()">
+          <option value="default">По умолчанию</option>
+          <option value="rarity_asc">Самые редкие сначала</option>
+          <option value="rarity_desc">Самые частые сначала</option>
+          <option value="unlock_desc">Недавно полученные</option>
+          <option value="name">Название</option>
+        </select>
+      </label>
       <label class="filter check"><input type="checkbox" id="filter-remaining" onchange="applyAchFilter()"> <span>Только оставшиеся</span></label>
+      <label class="filter check"><input type="checkbox" id="filter-new" onchange="applyAchFilter()"> <span>Только новые</span></label>
       <label class="filter check"><input type="checkbox" id="filter-unachievable" checked onchange="applyAchFilter()"> <span>Показать недостижимые</span></label>
       <span class="muted small" id="ach-count"></span>
     </div>
@@ -169,9 +212,13 @@
       {% set hasHacks = hacks|length > 0 %}
       {% set isHidden = a.hidden and not a.achieved %}
       {% set desc = a.description or ('Скрытое достижение' if a.hidden else '') %}
-      <button class="ach-card {% if a.achieved %}achieved{% else %}locked{% endif %} {% if a.unachievable %}is-unachievable{% endif %}"
+      <button class="ach-card {% if a.achieved %}achieved{% else %}locked{% endif %} {% if a.unachievable %}is-unachievable{% endif %} {% if a.is_new %}is-new{% endif %}"
         data-achieved="{{ 1 if a.achieved else 0 }}"
         data-unachievable="{{ 1 if a.unachievable else 0 }}"
+        data-new="{{ 1 if a.is_new else 0 }}"
+        data-rarity="{{ a.rarity_percent if a.rarity_percent is not none else '' }}"
+        data-unlock-time="{{ a.unlock_time or 0 }}"
+        data-name="{{ (a.display_name or a.api_name)|lower }}"
         data-api="{{ a.api_name }}"
         onclick="openAchievement(this.dataset.api)"
         id="ach-card-{{ a.api_name|replace(' ', '_')|replace('/', '_')|replace('.', '_')|replace(':','_') }}">
@@ -185,7 +232,13 @@
           <div class="ach-desc">{{ 'Скрытое достижение (нажмите для деталей)' if isHidden else (desc or 'Нет описания') }}</div>
           <div class="ach-badges">
             {% if a.unachievable %}<span class="badge badge-red">Недостижимо</span>{% endif %}
+            {% if a.is_new %}<span class="badge badge-blue">Новое</span>{% endif %}
             {% if a.hidden %}<span class="badge badge-dim">Скрытое</span>{% endif %}
+            {% if a.rarity_percent is not none %}
+              {% if a.rarity_percent < 1 %}<span class="badge badge-red" title="Глобальная редкость по Steam">&lt;1% редко</span>
+              {% elif a.rarity_percent < 5 %}<span class="badge badge-amber" title="Глобальная редкость по Steam">{{ '%.2f'|format(a.rarity_percent) }}% редко</span>
+              {% else %}<span class="badge badge-dim" title="Глобальная редкость по Steam">{{ '%.1f'|format(a.rarity_percent) }}%</span>{% endif %}
+            {% endif %}
             {% if hasGuide %}<span class="badge badge-green">Гайд</span>{% else %}<span class="badge badge-dim"{% if a.guide_reason %} title="{{ a.guide_reason }}"{% endif %}>Нет гайда</span>{% endif %}
             {% if hasHacks %}<span class="badge badge-amber">Лайфхаки</span>{% endif %}
             {% if a.dlc_names %}

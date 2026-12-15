@@ -36,6 +36,42 @@ def clamp_pct(v: float) -> float:
         return 0.0
     return max(0.0, min(100.0, float(v)))
 
+
+def rarity_weight(percent) -> float:
+    """Weight for one achievement: rare achievements count for more.
+
+    Missing global percentage is treated as a common achievement (weight 1).
+    """
+    try:
+        p = float(percent)
+    except (TypeError, ValueError):
+        p = 100.0
+    if p <= 0:
+        p = 0.01
+    p = min(100.0, p)
+    return math.log(100.0 / p) + 1.0
+
+
+def weighted_parts(rows) -> tuple[float, float]:
+    """Return (done_weight, total_weight) for rarity-weighted completion."""
+    total_w = 0.0
+    done_w = 0.0
+    for row in rows:
+        r = dict(row)
+        if int(r.get("unachievable") or 0):
+            continue
+        w = rarity_weight(r.get("percent"))
+        total_w += w
+        if int(r.get("achieved") or 0):
+            done_w += w
+    return done_w, total_w
+
+
+def weighted_completion(rows) -> float | None:
+    """Rarity-weighted completion from rows with achieved/unachievable/percent."""
+    done_w, total_w = weighted_parts(rows)
+    return (done_w / total_w * 100.0) if total_w > 0 else None
+
 def sanitize_filename(name: str) -> str:
     name = re.sub(r"[^a-zA-Z0-9._-]+", "_", name or "file")
     return name[:120] or "file"

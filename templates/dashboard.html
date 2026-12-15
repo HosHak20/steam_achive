@@ -9,8 +9,15 @@
   <div class="page-header-actions">
     <button id="btn-sync" class="btn btn-primary" onclick="startSync(false)">Обновить данные</button>
     <button id="btn-sync-full" class="btn btn-ghost" onclick="startSync(true)" title="Переобновить и магазинные данные/HLTB (медленнее)">Полное обновление</button>
+    <button id="btn-wheel" class="btn btn-ghost" onclick="openWheel()" title="Выбрать случайную игру из непройденных">🎲 Колесо</button>
+    <button id="btn-profile-share" class="btn btn-ghost" onclick="shareProfile()">Поделиться профилем</button>
   </div>
 </section>
+
+<div id="profile-share-wrap" class="profile-share-wrap {% if not profile_token %}hidden{% endif %}">
+  <span class="muted small">Публичная ссылка:</span>
+  <a id="profile-share-url" href="{% if profile_token %}/p/{{ profile_token }}{% endif %}" target="_blank" rel="noopener">{% if profile_token %}/p/{{ profile_token }}{% endif %}</a>
+</div>
 
 <div id="sync-panel" class="sync-panel hidden">
   <div class="sync-row">
@@ -55,8 +62,51 @@
 <section class="panel">
   <div class="panel-header">
     <div>
+      <h2>Быстрые победы</h2>
+      <p class="muted">Игры, где осталось 1–2 достижения. Удобно добить за один заход.</p>
+    </div>
+    <div class="panel-meta muted">{{ quick_wins|length if quick_wins else 0 }}</div>
+  </div>
+  <div id="quick-wins" class="quick-wins">
+    {% if not quick_wins %}
+      <div class="empty-state small">Пока нет игр с 1–2 оставшимися достижениями.</div>
+    {% else %}
+      <div class="quick-wins-list">
+        {% for g in quick_wins %}
+          <a class="quick-win-row" href="/game/{{ g.appid }}">
+            <div class="quick-win-main">
+              <div class="quick-win-name">{{ g.name }}</div>
+              <div class="quick-win-meta muted small">
+                <span>{{ '%.1f'|format(g.hours or 0) }} ч</span>
+                {% if g.remaining_hours is not none %}<span>· ~{{ '%.1f'|format(g.remaining_hours) }} ч до 100%</span>{% endif %}
+                {% if g.new_count %}<span>· новые: {{ g.new_count }}</span>{% endif %}
+              </div>
+            </div>
+            <div class="quick-win-badges">
+              <span class="badge badge-amber">Осталось {{ g.remaining }}</span>
+              {% if g.rarity_pct is not none %}<span class="badge badge-blue" title="Взвешенный прогресс по редкости">Взвеш. {{ '%.1f'|format(g.rarity_pct) }}%</span>{% endif %}
+              {% if g.rarest_remaining_percent is not none and g.rarest_remaining_percent < 5 %}
+                <span class="badge badge-red" title="Самое редкое оставшееся достижение">Редкое {{ '%.2f'|format(g.rarest_remaining_percent) }}%</span>
+              {% elif g.rarest_remaining_percent is not none %}
+                <span class="badge badge-dim" title="Самое редкое оставшееся достижение">Мин. {{ '%.1f'|format(g.rarest_remaining_percent) }}%</span>
+              {% endif %}
+            </div>
+          </a>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-header">
+    <div>
       <h2>История прогресса</h2>
-      <p class="muted">Снапшот суммарного % достижений сохраняется при каждом обновлении данных.</p>
+      <p class="muted">Снапшот суммарного % достижений сохраняется при каждом обновлении данных. Линия редкости учитывает глобальную редкость достижений.</p>
+    </div>
+    <div class="chart-legend muted small" aria-label="Легенда графика">
+      <span class="legend-item"><span class="legend-dot legend-dot-overall"></span>Общий %</span>
+      <span class="legend-item"><span class="legend-dot legend-dot-rarity"></span>Взвешенный % (редкость)</span>
     </div>
   </div>
   <div class="chart-wrap">
@@ -116,6 +166,7 @@
       <select class="input" name="sort">
         <option value="pct_desc" {% if filters.sort=='pct_desc' %}selected{% endif %}>% прохождения (убыв.)</option>
         <option value="pct_asc" {% if filters.sort=='pct_asc' %}selected{% endif %}>% прохождения (возр.)</option>
+        <option value="rarity_desc" {% if filters.sort=='rarity_desc' %}selected{% endif %}>Взвешенный % (редкость)</option>
         <option value="remaining_asc" {% if filters.sort=='remaining_asc' %}selected{% endif %}>Осталось меньше всего</option>
         <option value="hours_desc" {% if filters.sort=='hours_desc' %}selected{% endif %}>Часы в игре (убыв.)</option>
         <option value="hours_asc" {% if filters.sort=='hours_asc' %}selected{% endif %}>Часы в игре (возр.)</option>
@@ -177,6 +228,7 @@
             <div class="badges">
               {% if g.now_playing %}<span class="badge badge-blue">Сейчас</span>{% endif %}
               <span class="badge {{ badgeClass }}">{{ badge }}</span>
+              {% if g._new_count %}<span class="badge badge-blue" title="Новые достижения с последней синхронизации">Новые: {{ g._new_count }}</span>{% endif %}
               {% if g._dlc and g._dlc|length > 0 %}<span class="badge badge-purple">DLC {{ g._dlc|length }}</span>{% endif %}
               {% if g.manual_completed %}<span class="badge badge-green">Отмечена пройденной</span>{% endif %}
             </div>
@@ -186,6 +238,7 @@
             <span>·</span>
             <span>{{ g._unlocked }} / {{ g._total }} достижений</span>
             {% if g._remaining > 0 and not g._completed %}<span>·</span><span>осталось {{ g._remaining }}</span>{% endif %}
+            {% if g._remaining_hours is not none and g._remaining > 0 and not g._completed %}<span>·</span><span>~{{ '%.1f'|format(g._remaining_hours) }} ч до 100%</span>{% endif %}
             {% if g.hltb_main_hours %}<span>·</span><span>HLTB: ~{{ g.hltb_main_hours }} ч</span>{% endif %}
             {% if g._genres %}<span>·</span><span>{{ g._genres[:3]|join(', ') }}</span>{% endif %}
           </div>
@@ -194,6 +247,7 @@
         <div class="game-pct">
           <div class="pct-num {% if g._completed %}green{% endif %}">{{ '%.1f'|format(g._pct) }}%</div>
           <div class="pct-sub muted">прогресс</div>
+          {% if g._rarity_pct is not none %}<div class="pct-rarity muted" title="Взвешенный прогресс по редкости достижений">Взвеш. {{ '%.1f'|format(g._rarity_pct) }}%</div>{% endif %}
         </div>
       </a>
     {% endfor %}
@@ -248,7 +302,62 @@
   {% endif %}
 </section>
 
+<div id="wheel-modal" class="modal hidden" onclick="if(event.target===this) closeWheel()">
+  <div class="modal-card wheel-modal-card">
+    <div class="modal-header">
+      <div class="modal-title-wrap">
+        <div>
+          <div class="modal-title">Колесо непройденного</div>
+          <div class="modal-status muted">Выбирает случайную игру из вашей библиотеки с оставшимися достижениями.</div>
+        </div>
+      </div>
+      <button class="btn btn-ghost btn-small" onclick="closeWheel()">Закрыть</button>
+    </div>
+    <div class="modal-body wheel-modal-body">
+      <div class="wheel-controls">
+        <label class="filter">
+          <span>Часы в игре (от)</span>
+          <input class="input" type="number" min="0" step="0.5" id="wheel-hours-min" placeholder="0">
+        </label>
+        <label class="filter">
+          <span>Часы в игре (до)</span>
+          <input class="input" type="number" min="0" step="0.5" id="wheel-hours-max" placeholder="∞">
+        </label>
+        <div class="filter actions wheel-controls-actions">
+          <button id="wheel-spin" class="btn btn-primary" onclick="spinWheel()">Крутить</button>
+          <span id="wheel-pool-info" class="muted small"></span>
+        </div>
+      </div>
+      <div class="wheel-layout">
+        <div class="wheel-canvas-wrap">
+          <div class="wheel-pointer" aria-hidden="true">▼</div>
+          <canvas id="wheel-canvas" width="520" height="520"></canvas>
+        </div>
+        <div class="wheel-result-panel">
+          <div class="wheel-result-label muted">Результат</div>
+          <div id="wheel-result" class="wheel-result">Нажмите «Крутить», чтобы выбрать игру.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
   window.__SNAPSHOTS__ = {{ snapshots | tojson }};
+  window.__GAMES__ = [
+    {% for g in games %}
+    {
+      "appid": {{ g.appid | tojson }},
+      "name": {{ (g.name or '') | tojson }},
+      "hours": {{ (g._hours or 0) | tojson }},
+      "remaining": {{ (g._remaining or 0) | tojson }},
+      "pct": {{ (g._pct or 0) | tojson }},
+      "rarity_pct": {{ (g._rarity_pct if g._rarity_pct is not none else none) | tojson }},
+      "completed": {{ (true if g._completed else false) | tojson }},
+      "nowPlaying": {{ (true if g.now_playing else false) | tojson }}
+    }{% if not loop.last %},{% endif %}
+    {% endfor %}
+  ];
+  window.__PROFILE_TOKEN__ = {{ (profile_token or '') | tojson }};
 </script>
 {% include '_foot.html' %}

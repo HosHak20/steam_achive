@@ -16,7 +16,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import config
 from db import init_db, get_conn, ensure_schema, is_schema_error, is_locked_error
-from utils import now_iso, safe_json_loads, slug_token, sanitize_filename
+from utils import now_iso, safe_json_loads, slug_token, sanitize_filename, days_since, weighted_parts
 from services import steam as steam_svc
 from services import dlc as dlc_svc
 from services.sync import sync_user, get_sync_status, refresh_guides_for_game, fetch_guide_for_achievement
@@ -104,6 +104,59 @@ def _float_or_none(value: str) -> float | None:
         return float(str(value).replace(",", "."))
     except (TypeError, ValueError):
         return None
+
+
+def _is_new_achievement(new_since) -> bool:
+    """A Steam-added achievement stays marked "new" for a limited time."""
+    if not new_since:
+        return False
+    return days_since(str(new_since)) <= config.NEW_ACHIEVEMENT_DAYS
+
+
+def _remaining_hours(game: dict) -> float | None:
+    """Rough hours left to 100%: HLTB estimate minus already played hours."""
+    estimate = _float_or_none(game.get("hltb_main_hours"))
+    if estimate is None or estimate <= 0:
+        return None
+    played = int(game.get("playtime_forever") or 0) / 60.0
+    return round(max(0.0, estimate - played), 1)
+
+
+def _achievement_derived_map(conn, user_id: int) -> dict[int, dict]:
+    """Rarity/new counters grouped by appid, in one query for the dashboard."""
+    rows = conn.execute(
+        """
+        SELECT a.appid, a.achieved, a.unachievable, a.new_since, r.percent
+        FROM achievements a
+        LEFT JOIN achievement_rarity r ON r.appid=a.appid AND r.api_name=a.api_name
+        WHERE a.user_id=?
+        """,
+        (user_id,),
+    ).fetchall()
+    grouped: dict[int, list[dict]] = {}
+    for row in rows:
+        grouped.setdefault(int(row["appid"]), []).append(dict(row))
+
+    result: dict[int, dict] = {}
+    for appid, items in grouped.items():
+        done_w, total_w = weighted_parts(items)
+        rarity_pct = round(done_w / total_w * 100.0, 2) if total_w > 0 else None
+        new_count = sum(1 for item in items if _is_new_achievement(item.get("new_since")))
+        rarest = None
+        for item in items:
+            if item.get("achieved") or item.get("unachievable") or item.get("percent") is None:
+                continue
+            try:
+                percent = float(item["percent"])
+            except (TypeError, ValueError):
+                continue
+            rarest = percent if rarest is None else min(rarest, percent)
+        result[appid] = {
+            "rarity_pct": rarity_pct,
+            "new_count": new_count,
+            "rarest_remaining_percent": round(rarest, 3) if rarest is not None else None,
+        }
+    return result
 
 
 def recompute_game_totals(conn, user_id: int, appid: int):
@@ -254,6 +307,7 @@ def dashboard(
     if not user:
         return RedirectResponse("/login", status_code=303)
     user_id = user["id"]
+    ensure_schema()
 
     conn = get_conn()
     try:
@@ -268,11 +322,17 @@ def dashboard(
         unach_rows = conn.execute("SELECT DISTINCT appid FROM achievements WHERE user_id=? AND unachievable=1", (user_id,)).fetchall()
         unach_set = {int(r["appid"]) for r in unach_rows}
         snapshots = [dict(r) for r in conn.execute(
-            """SELECT snapshot_date, avg_completion, completed_games, total_games, total_unlocked, total_achievable
+            """SELECT snapshot_date, avg_completion, rarity_pct, completed_games, total_games, total_unlocked, total_achievable
                FROM progress_snapshots WHERE user_id=? ORDER BY snapshot_date DESC LIMIT 365""",
             (user_id,),
         ).fetchall()]
         snapshots.reverse()
+        profile_link = conn.execute(
+            "SELECT token FROM profile_share_links WHERE user_id=? ORDER BY created_at DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        profile_token = profile_link["token"] if profile_link else ""
+        derived = _achievement_derived_map(conn, user_id)
         completions = [dict(r) for r in conn.execute(
             """
             SELECT gc.appid, gc.completed_at, g.name, g.header_image
@@ -297,6 +357,11 @@ def dashboard(
     almost_ready_count = 0
     for g in games:
         m = game_metrics(g)
+        d = derived.get(int(g["appid"]), {})
+        g["_remaining_hours"] = _remaining_hours(g)
+        g["_rarity_pct"] = d.get("rarity_pct")
+        g["_new_count"] = d.get("new_count", 0)
+        g["_rarest_remaining_percent"] = d.get("rarest_remaining_percent")
         sum_pct += m["pct"]
         if m["completed"]:
             completed_games += 1
@@ -387,6 +452,9 @@ def dashboard(
         hours = int(g.get("playtime_forever") or 0)
         if sort == "pct_asc":
             return (pin, m["pct"], name)
+        if sort == "rarity_desc":
+            rarity = g.get("_rarity_pct")
+            return (pin, 0 if rarity is not None else 1, -(rarity or 0), name)
         if sort == "name":
             return (pin, name)
         if sort == "hours_desc":
@@ -409,6 +477,31 @@ def dashboard(
         g["_dlc"] = safe_json_loads(g.get("dlc_json"), [])
         g["_genres"] = safe_json_loads(g.get("genres_json"), [])
         g["_hours"] = round(int(g.get("playtime_forever") or 0) / 60.0, 1)
+        g["_remaining_hours"] = _remaining_hours(g)
+        g["_rarity_pct"] = derived.get(int(g["appid"]), {}).get("rarity_pct")
+        g["_new_count"] = derived.get(int(g["appid"]), {}).get("new_count", 0)
+        g["_rarest_remaining_percent"] = derived.get(int(g["appid"]), {}).get("rarest_remaining_percent")
+
+    quick_wins = []
+    for g in games:
+        m = game_metrics(g)
+        if m["completed"] or m["remaining"] not in (1, 2):
+            continue
+        quick_wins.append({
+            "appid": g["appid"],
+            "name": g.get("name") or f"App {g['appid']}",
+            "remaining": m["remaining"],
+            "rarity_pct": g.get("_rarity_pct"),
+            "rarest_remaining_percent": g.get("_rarest_remaining_percent"),
+            "hours": round(int(g.get("playtime_forever") or 0) / 60.0, 1),
+            "remaining_hours": g.get("_remaining_hours"),
+            "new_count": g.get("_new_count", 0),
+        })
+    quick_wins.sort(key=lambda x: (
+        x["remaining"],
+        -(x["rarity_pct"] if x["rarity_pct"] is not None else -1),
+        (x["name"] or "").lower(),
+    ))
 
     for w in wishlist:
         w["_genres"] = safe_json_loads(w.get("genres_json"), [])
@@ -438,6 +531,8 @@ def dashboard(
         genres=genres,
         snapshots=snapshots,
         completions=completions,
+        quick_wins=quick_wins,
+        profile_token=profile_token,
     )
 
 
@@ -446,11 +541,13 @@ def dashboard(
 def _load_achievement_rows(conn, user_id: int, appid: int):
     return conn.execute(
         """
-        SELECT a.*, m.guide_ru, m.guide_en, m.guide_source, m.guide_url, m.lifehacks_json,
+        SELECT a.*, r.percent AS rarity_percent, r.percent AS percent,
+               m.guide_ru, m.guide_en, m.guide_source, m.guide_url, m.lifehacks_json,
                m.guide_cached_at, m.checklist_json, m.guide_screenshots_json,
                m.guide_status, m.guide_reason, m.guide_checked_at
         FROM achievements a
         LEFT JOIN achievement_meta m ON m.user_id=a.user_id AND m.appid=a.appid AND m.api_name=a.api_name
+        LEFT JOIN achievement_rarity r ON r.appid=a.appid AND r.api_name=a.api_name
         WHERE a.user_id=? AND a.appid=?
         ORDER BY a.achieved DESC, a.unachievable ASC, a.display_name ASC
         """,
@@ -535,6 +632,8 @@ def game_page(request: Request, appid: int):
         a["guide_screenshots"] = safe_json_loads(a.get("guide_screenshots_json"), [])
         a["screenshots"] = shots_by.get(a["api_name"], [])
         a["unlock_date"] = format_unlock_time(a.get("unlock_time"))
+        a["rarity_percent"] = _float_or_none(a.get("rarity_percent"))
+        a["is_new"] = _is_new_achievement(a.get("new_since"))
         a["dlc_names"] = dlc_by_api.get(a["api_name"], [])
         a["dlc_requires_check"] = any(d.get("requires_check") for d in a["dlc_names"])
         achievements.append(a)
@@ -542,6 +641,10 @@ def game_page(request: Request, appid: int):
 
     for d in dlc_rows:
         d["related_names"] = [achievement_names.get(api, api) for api in d["related"]]
+
+    done_w, total_w = weighted_parts(ach_rows)
+    rarity_pct = round(done_w / total_w * 100.0, 2) if total_w > 0 else None
+    new_count = sum(1 for a in achievements if a["is_new"])
 
     dlc_owned = [d for d in dlc_rows if d["owned"] == 1]
     dlc_not_owned = [d for d in dlc_rows if d["owned"] == 0]
@@ -564,6 +667,8 @@ def game_page(request: Request, appid: int):
             "unlock_date": a.get("unlock_date") or "",
             "unachievable": bool(a.get("unachievable")),
             "unachievable_reason": a.get("unachievable_reason") or "",
+            "rarity_percent": a.get("rarity_percent"),
+            "is_new": bool(a.get("is_new")),
             "guide_ru": a.get("guide_ru") or "",
             "guide_en": a.get("guide_en") or "",
             "guide_source": a.get("guide_source") or "",
@@ -595,6 +700,8 @@ def game_page(request: Request, appid: int):
             "total": m["total"], "unlocked": m["unlocked"], "remaining": m["remaining"],
             "pct": m["pct"], "rawPct": m["raw_pct"], "totalRaw": m["raw_total"],
             "unlockedRaw": m["raw_unlocked"],
+            "rarity_pct": rarity_pct, "new_count": new_count,
+            "remaining_hours": _remaining_hours(game),
         },
     )
 
@@ -1111,6 +1218,33 @@ async def api_share(request: Request):
         conn.close()
 
 
+@app.post("/api/profile/share")
+async def api_profile_share(request: Request):
+    """Create (or reuse) a read-only token for the public profile page."""
+    user = require_user(request)
+    if not user:
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    ensure_schema()
+    conn = get_conn()
+    try:
+        existing = conn.execute(
+            "SELECT token FROM profile_share_links WHERE user_id=? ORDER BY created_at DESC LIMIT 1",
+            (user["id"],),
+        ).fetchone()
+        if existing:
+            token = existing["token"]
+        else:
+            token = slug_token(12)
+            conn.execute(
+                "INSERT INTO profile_share_links (token, user_id) VALUES (?, ?)",
+                (token, user["id"]),
+            )
+            conn.commit()
+        return JSONResponse({"ok": True, "token": token, "url": f"/p/{token}"})
+    finally:
+        conn.close()
+
+
 @app.post("/api/achievement/unachievable")
 async def api_unachievable(request: Request):
     user = require_user(request)
@@ -1219,6 +1353,135 @@ async def _save_screenshot(user: dict, appid: int, api_name: str, data_url: str)
     finally:
         conn.close()
     return JSONResponse({"ok": True, "screenshot": {"file_path": rel}})
+
+
+# -------------------- Public profile --------------------
+
+@app.get("/p/{token}", response_class=HTMLResponse)
+@app.get("/profile/{token}", response_class=HTMLResponse)
+def public_profile_page(request: Request, token: str):
+    """Read-only profile. Only explicitly whitelisted public fields are passed."""
+    ensure_schema()
+    conn = get_conn()
+    try:
+        link = conn.execute("SELECT user_id FROM profile_share_links WHERE token=?", (token,)).fetchone()
+        if not link:
+            return HTMLResponse("Profile link not found", status_code=404)
+        user_id = int(link["user_id"])
+        user_row = conn.execute(
+            "SELECT persona_name, avatar, profile_url FROM users WHERE id=?", (user_id,)
+        ).fetchone()
+        if not user_row:
+            return HTMLResponse("Profile link not found", status_code=404)
+        game_rows = conn.execute(
+            """
+            SELECT appid, name, header_image, playtime_forever, total_achievements,
+                   unlocked_achievements, achievable_total, unlocked_achievable,
+                   hltb_main_hours, manual_completed
+            FROM games
+            WHERE user_id=? AND is_wishlist=0 AND has_achievements=1
+            ORDER BY unlocked_achievable DESC, name ASC
+            """,
+            (user_id,),
+        ).fetchall()
+        ach_rows = conn.execute(
+            """
+            SELECT a.appid, a.display_name, a.description, a.hidden, a.icon, a.icon_local,
+                   a.achieved, a.unlock_time, a.unachievable,
+                   r.percent AS rarity_percent, r.percent AS percent
+            FROM achievements a
+            LEFT JOIN achievement_rarity r ON r.appid=a.appid AND r.api_name=a.api_name
+            WHERE a.user_id=?
+            ORDER BY a.appid, a.achieved DESC, a.display_name ASC
+            """,
+            (user_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    profile = {
+        "persona_name": user_row["persona_name"] or "Steam profile",
+        "avatar": user_row["avatar"] or "",
+        "profile_url": user_row["profile_url"] or "",
+    }
+
+    games_by_appid: dict[int, list[dict]] = {}
+    for row in ach_rows:
+        games_by_appid.setdefault(int(row["appid"]), []).append(dict(row))
+
+    games = []
+    total_games = 0
+    completed_games = 0
+    total_unlocked = 0
+    total_achievable = 0
+    sum_pct = 0.0
+    weighted_done = 0.0
+    weighted_total = 0.0
+    for row in game_rows:
+        g = dict(row)
+        m = game_metrics(g)
+        appid = int(g["appid"])
+        rows = games_by_appid.get(appid, [])
+        done_w, all_w = weighted_parts(rows)
+        weighted_done += done_w
+        weighted_total += all_w
+        total_games += 1
+        completed_games += 1 if m["completed"] else 0
+        total_unlocked += m["unlocked"]
+        total_achievable += m["total"]
+        sum_pct += m["pct"]
+        games.append({
+            "appid": appid,
+            "name": g.get("name") or f"App {appid}",
+            "header_image": g.get("header_image") or "",
+            "hours": round(int(g.get("playtime_forever") or 0) / 60.0, 1),
+            "unlocked": m["unlocked"],
+            "total": m["total"],
+            "remaining": m["remaining"],
+            "pct": round(m["pct"], 2),
+            "rarity_pct": round(done_w / all_w * 100.0, 2) if all_w > 0 else None,
+            "completed": m["completed"],
+        })
+
+    game_names = {g["appid"]: g["name"] for g in games}
+    achievements_by_game = []
+    for appid in sorted(games_by_appid, key=lambda a: game_names.get(a, "").lower()):
+        items = []
+        for row in games_by_appid[appid]:
+            hidden_locked = bool(row.get("hidden")) and not bool(row.get("achieved"))
+            items.append({
+                "display_name": row.get("display_name") or "Achievement",
+                "description": "" if hidden_locked else (row.get("description") or ""),
+                "icon": row.get("icon_local") or row.get("icon") or "",
+                "achieved": bool(row.get("achieved")),
+                "unlock_date": format_unlock_time(row.get("unlock_time")),
+                "rarity_percent": _float_or_none(row.get("rarity_percent")),
+                "unachievable": bool(row.get("unachievable")),
+            })
+        achievements_by_game.append({
+            "appid": appid,
+            "name": game_names.get(appid, f"App {appid}"),
+            "achievements": items,
+        })
+
+    stats = {
+        "total_games": total_games,
+        "completed_games": completed_games,
+        "total_unlocked": total_unlocked,
+        "total_achievable": total_achievable,
+        "avg_completion": round(sum_pct / total_games, 2) if total_games else 0.0,
+        "overall_pct": round(total_unlocked / total_achievable * 100.0, 2) if total_achievable else 0.0,
+        "rarity_pct": round(weighted_done / weighted_total * 100.0, 2) if weighted_total > 0 else None,
+    }
+    return tpl(
+        request,
+        "profile_public.html",
+        current_user=None,
+        profile=profile,
+        stats=stats,
+        games=games,
+        achievements_by_game=achievements_by_game,
+    )
 
 
 # -------------------- Share page --------------------

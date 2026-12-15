@@ -1,0 +1,108 @@
+{% set title = 'Публичный профиль — Steam Achievement Tracker' %}
+{% include '_head.html' %}
+
+<section class="page-header">
+  <div class="public-profile-head">
+    {% if profile.avatar %}<img class="public-avatar" src="{{ profile.avatar }}" alt="" loading="lazy">{% endif %}
+    <div>
+      <h1>{{ profile.persona_name }}</h1>
+      <p class="muted">Публичный read-only профиль: статистика, игры и достижения.</p>
+      {% if profile.profile_url %}<a class="small" href="{{ profile.profile_url }}" target="_blank" rel="noopener">Профиль в Steam ↗</a>{% endif %}
+    </div>
+  </div>
+</section>
+
+<section class="stats-grid">
+  <div class="stat-card">
+    <div class="stat-label">Игр с достижениями</div>
+    <div class="stat-value">{{ stats.total_games }}</div>
+    <div class="stat-sub muted">в публичной библиотеке</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Пройдено на 100%</div>
+    <div class="stat-value">{{ stats.completed_games }}</div>
+    <div class="stat-sub muted">игр с achievements</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Средний % прохождения</div>
+    <div class="stat-value">{{ '%.1f'|format(stats.avg_completion) }}%</div>
+    <div class="stat-sub muted">по играм</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Суммарный прогресс</div>
+    <div class="stat-value">{{ stats.total_unlocked }} / {{ stats.total_achievable }}</div>
+    <div class="stat-sub muted">{{ '%.1f'|format(stats.overall_pct) }}% достижений получено</div>
+  </div>
+  <div class="stat-card accent">
+    <div class="stat-label">Взвешенный % (редкость)</div>
+    <div class="stat-value">{% if stats.rarity_pct is not none %}{{ '%.1f'|format(stats.rarity_pct) }}%{% else %}—{% endif %}</div>
+    <div class="stat-sub muted">редкие достижения ценнее</div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-header">
+    <div>
+      <h2>Игры</h2>
+      <p class="muted">Только игры с достижениями. Wishlist и приватные заметки не показываются.</p>
+    </div>
+    <div class="panel-meta muted">{{ games|length }}</div>
+  </div>
+  <div class="public-games-list">
+    {% if not games %}
+      <div class="empty-state small">Пока нет игр с достижениями.</div>
+    {% endif %}
+    {% for g in games %}
+      <a class="public-game-row" href="/game/{{ g.appid }}">
+        <div class="public-game-cover">
+          {% if g.header_image %}<img src="{{ g.header_image }}" alt="{{ g.name }}" loading="lazy">{% else %}<div class="cover-placeholder">🎮</div>{% endif %}
+        </div>
+        <div class="public-game-main">
+          <div class="public-game-name">{{ g.name }}</div>
+          <div class="muted small">{{ g.hours }} ч · {{ g.unlocked }} / {{ g.total }} достижений{% if g.remaining %} · осталось {{ g.remaining }}{% endif %}</div>
+        </div>
+        <div class="public-game-pct">
+          <div class="pct-num {% if g.completed %}green{% endif %}">{{ '%.1f'|format(g.pct) }}%</div>
+          {% if g.rarity_pct is not none %}<div class="muted small">взвеш. {{ '%.1f'|format(g.rarity_pct) }}%</div>{% endif %}
+        </div>
+      </a>
+    {% endfor %}
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-header">
+    <div>
+      <h2>Достижения</h2>
+      <p class="muted">Публичный список полученных и оставшихся достижений. Гайды, лайфхаки, чек-листы и заметки скрыты.</p>
+    </div>
+  </div>
+  <div class="public-ach-summary">
+    {% if not achievements_by_game %}
+      <div class="empty-state small">Достижений пока нет.</div>
+    {% endif %}
+    {% for block in achievements_by_game %}
+      <details class="public-ach-game" {% if loop.first %}open{% endif %}>
+        <summary>{{ block.name }} <span class="muted small">({{ block.achievements|length }})</span></summary>
+        <div class="public-ach-grid">
+          {% for a in block.achievements %}
+            <div class="public-ach {% if a.achieved %}achieved{% endif %}">
+              {% if a.icon %}<img src="{{ a.icon }}" alt="" loading="lazy">{% endif %}
+              <div class="public-ach-body">
+                <div class="public-ach-name">{{ a.display_name }}</div>
+                <div class="muted small">
+                  {% if a.achieved %}Получено{% if a.unlock_date %}: {{ a.unlock_date }}{% endif %}{% else %}Не получено{% endif %}
+                  {% if a.unachievable %} · недостижимо{% endif %}
+                  {% if a.rarity_percent is not none %} · {{ '%.2f'|format(a.rarity_percent) }}%{% endif %}
+                </div>
+                {% if a.description %}<div class="public-ach-desc muted small">{{ a.description }}</div>{% endif %}
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+      </details>
+    {% endfor %}
+  </div>
+</section>
+
+{% include '_foot.html' %}

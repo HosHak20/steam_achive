@@ -39,6 +39,30 @@
   }
   window.postJSON = postJSON;
 
+  function formatPct(v, digits) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '';
+    return n.toFixed(typeof digits === 'number' ? digits : 1) + '%';
+  }
+
+  function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+  }
+
+  function randomIndex(maxExclusive) {
+    const n = Math.floor(Number(maxExclusive) || 0);
+    if (n <= 0) return 0;
+    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+      const buf = new Uint32Array(1);
+      const limit = Math.floor(0x100000000 / n) * n; // rejection sampling to avoid modulo bias
+      do {
+        window.crypto.getRandomValues(buf);
+      } while (buf[0] >= limit);
+      return buf[0] % n;
+    }
+    return Math.floor(Math.random() * n);
+  }
+
   // ------------------------------------------------------------------
   // Sync (dashboard)
   // ------------------------------------------------------------------
@@ -173,14 +197,20 @@
     const ih = H - pad.t - pad.b;
 
     // Prefer the overall (total unlocked / total achievable) percentage.
-    const vals = data.map((d) => {
+    const overall = data.map((d) => {
       const total = Number(d.total_achievable || 0);
       const unlocked = Number(d.total_unlocked || 0);
       if (total > 0) return (unlocked / total) * 100;
       return Number(d.avg_completion || 0);
     });
+    const rarity = data.map((d) => {
+      const v = d && d.rarity_pct;
+      return (v === null || v === undefined || v === '') ? null : Number(v);
+    });
 
-    const maxVal = Math.max.apply(null, vals.concat([1]));
+    const allVals = overall.slice();
+    rarity.forEach((v) => { if (v !== null && Number.isFinite(v)) allVals.push(v); });
+    const maxVal = Math.max.apply(null, allVals.concat([1]));
     const maxY = Math.max(10, Math.ceil(maxVal / 5) * 5);
     const xFor = (i) => pad.l + (i * iw / (data.length - 1));
     const yFor = (v) => pad.t + ih - (Math.max(0, Math.min(maxY, v)) / maxY) * ih;
@@ -213,11 +243,42 @@
       ctx.fillText(String(data[i].snapshot_date || '').slice(5), xFor(i), H - pad.b + 8);
     }
 
-    // area
+    function drawLine(values, color, opts) {
+      const points = [];
+      for (let i = 0; i < values.length; i++) {
+        const v = values[i];
+        if (v === null || v === undefined || !Number.isFinite(Number(v))) continue;
+        points.push({ i, v: Number(v) });
+      }
+      if (!points.length) return;
+      ctx.beginPath();
+      points.forEach((p, idx) => {
+        const x = xFor(p.i);
+        const y = yFor(p.v);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = color;
+      ctx.lineWidth = opts && opts.width ? opts.width : 2.5;
+      if (opts && opts.dashed) ctx.setLineDash([6, 4]);
+      else ctx.setLineDash([]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (!opts || opts.dots !== false) {
+        for (const p of points) {
+          ctx.beginPath();
+          ctx.arc(xFor(p.i), yFor(p.v), opts && opts.dotR ? opts.dotR : 3, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+        }
+      }
+    }
+
+    // overall area + line
     ctx.beginPath();
-    ctx.moveTo(xFor(0), yFor(vals[0]));
-    for (let i = 1; i < vals.length; i++) ctx.lineTo(xFor(i), yFor(vals[i]));
-    ctx.lineTo(xFor(vals.length - 1), yFor(0));
+    ctx.moveTo(xFor(0), yFor(overall[0]));
+    for (let i = 1; i < overall.length; i++) ctx.lineTo(xFor(i), yFor(overall[i]));
+    ctx.lineTo(xFor(overall.length - 1), yFor(0));
     ctx.lineTo(xFor(0), yFor(0));
     ctx.closePath();
     const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ih);
@@ -226,41 +287,356 @@
     ctx.fillStyle = grad;
     ctx.fill();
 
-    // line
-    ctx.beginPath();
-    ctx.moveTo(xFor(0), yFor(vals[0]));
-    for (let i = 1; i < vals.length; i++) ctx.lineTo(xFor(i), yFor(vals[i]));
-    ctx.strokeStyle = '#66c0f4';
-    ctx.lineWidth = 2.5;
-    ctx.stroke();
-
-    for (let i = 0; i < vals.length; i++) {
-      ctx.beginPath();
-      ctx.arc(xFor(i), yFor(vals[i]), 3, 0, Math.PI * 2);
-      ctx.fillStyle = '#8fd3ff';
-      ctx.fill();
-    }
+    drawLine(overall, '#66c0f4', { width: 2.5, dotR: 3 });
+    drawLine(rarity, '#f5c86a', { width: 2, dotR: 2.5, dashed: false });
   }
 
   let resizeTimer = null;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(renderHistoryChart, 150);
+    resizeTimer = setTimeout(() => {
+      renderHistoryChart();
+      drawWheel(wheelState.currentRotation || 0);
+      renderUnlockTimeline();
+    }, 150);
   });
 
   // ------------------------------------------------------------------
-  // Game page: achievement filters
+  // Dashboard: public profile sharing
   // ------------------------------------------------------------------
+  window.shareProfile = async function shareProfile() {
+    const btn = $('#btn-profile-share');
+    const wrap = $('#profile-share-wrap');
+    const link = $('#profile-share-url');
+    if (btn) { btn.disabled = true; btn.textContent = 'Создаю ссылку...'; }
+    try {
+      const r = await postJSON('/api/profile/share', {});
+      const url = (r && r.url) ? String(r.url) : '';
+      if (!url) throw new Error('Сервер не вернул URL');
+      if (link) {
+        link.href = url;
+        link.textContent = url;
+      }
+      if (wrap) wrap.classList.remove('hidden');
+      try {
+        await navigator.clipboard.writeText(new URL(url, window.location.origin).toString());
+        toast('Ссылка на профиль скопирована');
+      } catch (_) {
+        toast('Ссылка создана');
+      }
+    } catch (e) {
+      toast(e.message || 'Не удалось создать ссылку', true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Поделиться профилем'; }
+    }
+  };
+
+  // ------------------------------------------------------------------
+  // Dashboard: "Wheel of unfinished"
+  // ------------------------------------------------------------------
+  const wheelState = {
+    games: [],
+    rotation: 0,
+    currentRotation: 0,
+    spinning: false,
+    selected: null,
+  };
+
+  function getWheelPool() {
+    const src = Array.isArray(window.__GAMES__) ? window.__GAMES__ : [];
+    const minRaw = ($('#wheel-hours-min') || {}).value;
+    const maxRaw = ($('#wheel-hours-max') || {}).value;
+    const minH = minRaw === '' || minRaw === null || minRaw === undefined ? -Infinity : Number(minRaw);
+    const maxH = maxRaw === '' || maxRaw === null || maxRaw === undefined ? Infinity : Number(maxRaw);
+    return src.filter((g) => {
+      if (!g) return false;
+      if (g.completed) return false;
+      const remaining = Number(g.remaining || 0);
+      if (!(remaining > 0)) return false;
+      const hours = Number(g.hours || 0);
+      if (Number.isFinite(minH) && hours < minH) return false;
+      if (Number.isFinite(maxH) && hours > maxH) return false;
+      return true;
+    });
+  }
+
+  function wheelColors(n) {
+    const palette = ['#4aa3df', '#7ed957', '#f5c86a', '#c49bff', '#ff8f8f', '#66c0f4', '#8be0c2', '#f0a35e', '#8ea2ff', '#d96ba0'];
+    const out = [];
+    for (let i = 0; i < n; i++) out.push(palette[i % palette.length]);
+    return out;
+  }
+
+  function truncateWheelLabel(name, maxLen) {
+    const s = String(name || '').trim();
+    const lim = maxLen || 18;
+    if (s.length <= lim) return s;
+    return s.slice(0, Math.max(1, lim - 1)).trimEnd() + '…';
+  }
+
+  function drawWheel(rotation) {
+    const canvas = $('#wheel-canvas');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const size = Math.max(260, Math.min(520, canvas.clientWidth || canvas.width || 520));
+    canvas.width = Math.floor(size * dpr);
+    canvas.height = Math.floor(size * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const W = size;
+    const H = size;
+    const cx = W / 2;
+    const cy = H / 2;
+    const r = Math.min(W, H) / 2 - 8;
+    ctx.clearRect(0, 0, W, H);
+
+    const games = wheelState.games;
+    if (!games.length) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = '#152232';
+      ctx.fill();
+      ctx.strokeStyle = '#2a3d52';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = '#9aa7b4';
+      ctx.font = '16px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Нет игр по фильтру', cx, cy);
+      wheelState.currentRotation = rotation || 0;
+      return;
+    }
+
+    const n = games.length;
+    const arc = (Math.PI * 2) / n;
+    const colors = wheelColors(n);
+    const rot = typeof rotation === 'number' ? rotation : 0;
+    wheelState.currentRotation = rot;
+
+    for (let i = 0; i < n; i++) {
+      const start = rot + i * arc;
+      const end = start + arc;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, r, start, end);
+      ctx.closePath();
+      ctx.fillStyle = colors[i];
+      ctx.globalAlpha = 0.82;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = '#0f1720';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // label
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(start + arc / 2);
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#0b1117';
+      ctx.font = (n > 24 ? '10px' : n > 14 ? '11px' : '13px') + ' Inter, sans-serif';
+      const label = truncateWheelLabel(games[i].name, n > 30 ? 12 : n > 16 ? 16 : 20);
+      ctx.fillText(label, r - 14, 0);
+      ctx.restore();
+    }
+
+    // center
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(22, r * 0.12), 0, Math.PI * 2);
+    ctx.fillStyle = '#111a24';
+    ctx.fill();
+    ctx.strokeStyle = '#66c0f4';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = '#e6edf3';
+    ctx.font = 'bold 12px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('GO', cx, cy);
+  }
+
+  function updateWheelPoolInfo() {
+    const info = $('#wheel-pool-info');
+    const pool = getWheelPool();
+    if (info) info.textContent = pool.length ? ('В колесе: ' + pool.length + ' игр') : 'Нет подходящих игр';
+    return pool;
+  }
+
+  window.openWheel = function openWheel() {
+    const modal = $('#wheel-modal');
+    if (!modal) return;
+    // Prefill hour inputs from current dashboard filter values if available.
+    const minSrc = document.querySelector('input[name="hoursMin"]');
+    const maxSrc = document.querySelector('input[name="hoursMax"]');
+    const minInput = $('#wheel-hours-min');
+    const maxInput = $('#wheel-hours-max');
+    if (minInput && minSrc && minInput.value === '') minInput.value = minSrc.value || '';
+    if (maxInput && maxSrc && maxInput.value === '') maxInput.value = maxSrc.value || '';
+
+    wheelState.games = updateWheelPoolInfo();
+    wheelState.selected = null;
+    drawWheel(wheelState.currentRotation || -Math.PI / 2);
+    const result = $('#wheel-result');
+    if (result) result.innerHTML = 'Нажмите «Крутить», чтобы выбрать игру.';
+    modal.classList.remove('hidden');
+    document.body.style.overflow = 'hidden';
+    // redraw after layout (canvas size depends on CSS)
+    setTimeout(() => { drawWheel(wheelState.currentRotation || -Math.PI / 2); }, 0);
+  };
+
+  window.closeWheel = function closeWheel() {
+    const modal = $('#wheel-modal');
+    if (!modal) return;
+    if (wheelState.spinning) return; // avoid inconsistent state mid-animation
+    modal.classList.add('hidden');
+    const achModal = $('#ach-modal');
+    if (!achModal || achModal.classList.contains('hidden')) {
+      document.body.style.overflow = '';
+    }
+  };
+
+  function normalizeAngle(a) {
+    const tau = Math.PI * 2;
+    return ((a % tau) + tau) % tau;
+  }
+
+  window.spinWheel = function spinWheel() {
+    if (wheelState.spinning) return;
+    const pool = updateWheelPoolInfo();
+    wheelState.games = pool;
+    if (!pool.length) {
+      drawWheel(wheelState.currentRotation || 0);
+      const result = $('#wheel-result');
+      if (result) result.innerHTML = '<span class="muted">Нет игр по выбранным фильтрам.</span>';
+      return;
+    }
+
+    const n = pool.length;
+    const chosen = randomIndex(n);
+    wheelState.selected = pool[chosen];
+    wheelState.spinning = true;
+    const spinBtn = $('#wheel-spin');
+    if (spinBtn) { spinBtn.disabled = true; spinBtn.textContent = 'Крутится...'; }
+
+    const arc = (Math.PI * 2) / n;
+    // Pointer is at top (-PI/2). We want chosen segment center to land there.
+    const targetCenter = -Math.PI / 2;
+    const current = typeof wheelState.currentRotation === 'number' ? wheelState.currentRotation : 0;
+    const desired = targetCenter - (chosen * arc + arc / 2);
+    // Add several full turns for animation.
+    const extraTurns = 5 + randomIndex(3); // 5-7 turns
+    const deltaBase = normalizeAngle(desired - current);
+    const finalRotation = current + extraTurns * Math.PI * 2 + deltaBase;
+    const startRotation = current;
+    const duration = 2600;
+    const start = performance.now();
+
+    function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
+
+    function frame(now) {
+      const t = clamp((now - start) / duration, 0, 1);
+      const eased = easeOutCubic(t);
+      const rot = startRotation + (finalRotation - startRotation) * eased;
+      drawWheel(rot);
+      if (t < 1) {
+        requestAnimationFrame(frame);
+        return;
+      }
+      wheelState.currentRotation = finalRotation;
+      wheelState.spinning = false;
+      if (spinBtn) { spinBtn.disabled = false; spinBtn.textContent = 'Крутить'; }
+      const g = wheelState.selected;
+      const result = $('#wheel-result');
+      if (result && g) {
+        const meta = [];
+        meta.push((Number(g.remaining) || 0) + ' осталось');
+        meta.push(formatPct(Number(g.pct) || 0, 1));
+        if (g.rarity_pct !== null && g.rarity_pct !== undefined && g.rarity_pct !== '') {
+          meta.push('взвеш. ' + formatPct(g.rarity_pct, 1));
+        }
+        result.innerHTML =
+          '<div class="wheel-result-name">' + escapeHtml(g.name || 'Игра') + '</div>' +
+          '<div class="wheel-result-meta muted small">' + escapeHtml(meta.join(' · ')) + '</div>' +
+          '<a class="btn btn-primary btn-small" href="/game/' + encodeURIComponent(g.appid) + '">Открыть игру</a>';
+      }
+    }
+    requestAnimationFrame(frame);
+  };
+
+  // ------------------------------------------------------------------
+  // Game page: achievement filters / sorting
+  // ------------------------------------------------------------------
+  function sortAchievementCards(mode) {
+    const grid = $('#ach-grid');
+    if (!grid) return;
+    const cards = $$('.ach-card', grid);
+    if (cards.length < 2) return;
+    const decorated = cards.map((card, index) => {
+      const rarityRaw = card.dataset.rarity;
+      const rarity = (rarityRaw === '' || rarityRaw === undefined) ? null : Number(rarityRaw);
+      return {
+        card,
+        index,
+        achieved: card.dataset.achieved === '1',
+        unach: card.dataset.unachievable === '1',
+        isNew: card.dataset.new === '1',
+        rarity: Number.isFinite(rarity) ? rarity : null,
+        unlock: Number(card.dataset.unlockTime || 0) || 0,
+        name: String(card.dataset.name || '').toLowerCase(),
+      };
+    });
+
+    function cmp(a, b) {
+      if (mode === 'rarity_asc') {
+        // Rarest first (lowest percent). Unknown rarity goes last.
+        const ar = a.rarity === null ? 9999 : a.rarity;
+        const br = b.rarity === null ? 9999 : b.rarity;
+        if (ar !== br) return ar - br;
+        if (a.achieved !== b.achieved) return a.achieved ? 1 : -1;
+      } else if (mode === 'rarity_desc') {
+        const ar = a.rarity === null ? -1 : a.rarity;
+        const br = b.rarity === null ? -1 : b.rarity;
+        if (ar !== br) return br - ar;
+      } else if (mode === 'unlock_desc') {
+        // Recently unlocked first; locked goes after unlocked.
+        if (a.achieved !== b.achieved) return a.achieved ? -1 : 1;
+        if (a.unlock !== b.unlock) return b.unlock - a.unlock;
+      } else if (mode === 'name') {
+        const c = a.name.localeCompare(b.name, 'ru');
+        if (c !== 0) return c;
+      } else {
+        // default: preserve server order
+        return a.index - b.index;
+      }
+      // tie-breakers
+      if (a.achieved !== b.achieved) return a.achieved ? 1 : -1;
+      const c = a.name.localeCompare(b.name, 'ru');
+      if (c !== 0) return c;
+      return a.index - b.index;
+    }
+
+    decorated.sort(cmp);
+    decorated.forEach((item) => grid.appendChild(item.card));
+  }
+
   window.applyAchFilter = function applyAchFilter() {
     const onlyRemaining = $('#filter-remaining') && $('#filter-remaining').checked;
+    const onlyNew = $('#filter-new') && $('#filter-new').checked;
     const showUnach = !$('#filter-unachievable') || $('#filter-unachievable').checked;
+    const sortMode = ($('#ach-sort') || {}).value || 'default';
+    sortAchievementCards(sortMode);
+
     const cards = $$('.ach-card');
     let shown = 0;
     cards.forEach((card) => {
       const achieved = card.dataset.achieved === '1';
       const unach = card.dataset.unachievable === '1';
+      const isNew = card.dataset.new === '1';
       let visible = true;
       if (onlyRemaining && achieved) visible = false;
+      if (onlyNew && !isNew) visible = false;
       if (!showUnach && unach) visible = false;
       card.style.display = visible ? '' : 'none';
       if (visible) shown += 1;
@@ -1011,10 +1387,132 @@
   };
 
   // ------------------------------------------------------------------
+  // Game page: unlock timeline (local dates)
+  // ------------------------------------------------------------------
+  function localDayKey(ms) {
+    const d = new Date(ms);
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' +
+      String(d.getDate()).padStart(2, '0');
+  }
+
+  function renderUnlockTimeline() {
+    const list = Array.isArray(window.__ACHIEVEMENTS__) ? window.__ACHIEVEMENTS__ : [];
+    const times = [];
+    for (const a of list) {
+      if (!a || !a.achieved) continue;
+      const ts = Number(a.unlock_time || 0);
+      if (ts > 0 && Number.isFinite(ts)) times.push(ts * 1000);
+    }
+    times.sort((a, b) => a - b);
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const weekStart = new Date(today);
+    weekStart.setDate(today.getDate() - 6);
+    const todayKey = localDayKey(today.getTime());
+    const todayCount = times.filter((t) => localDayKey(t) === todayKey).length;
+    const weekCount = times.filter((t) => t >= weekStart.getTime()).length;
+    const totalEl = $('#unlock-total');
+    const todayEl = $('#unlock-today');
+    const weekEl = $('#unlock-week');
+    if (todayEl) todayEl.textContent = String(todayCount);
+    if (weekEl) weekEl.textContent = String(weekCount);
+    if (totalEl) totalEl.textContent = String(times.length);
+
+    const counts = new Map();
+    times.forEach((t) => {
+      const key = localDayKey(t);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    });
+
+    const heatmap = $('#unlock-heatmap');
+    if (heatmap) {
+      heatmap.innerHTML = '';
+      const start = new Date(today);
+      start.setDate(today.getDate() - 83);
+      for (let col = 0; col < 12; col++) {
+        const colEl = document.createElement('div');
+        colEl.className = 'heatmap-col';
+        for (let row = 0; row < 7; row++) {
+          const d = new Date(start);
+          d.setDate(start.getDate() + col * 7 + row);
+          const key = localDayKey(d.getTime());
+          const n = counts.get(key) || 0;
+          const level = n === 0 ? 0 : n === 1 ? 1 : n === 2 ? 2 : n <= 4 ? 3 : 4;
+          const cell = document.createElement('div');
+          cell.className = 'heatmap-cell l' + level;
+          cell.title = key + ': ' + n + ' достижений';
+          colEl.appendChild(cell);
+        }
+        heatmap.appendChild(colEl);
+      }
+    }
+
+    const canvas = $('#unlock-months');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.max(260, canvas.clientWidth || canvas.parentElement.clientWidth || 420);
+    const H = 180;
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    const months = [];
+    for (let i = 11; i >= 0; i--) {
+      const d = new Date(today.getFullYear(), today.getMonth() - i, 1);
+      const key = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+      const n = times.filter((t) => {
+        const td = new Date(t);
+        return td.getFullYear() === d.getFullYear() && td.getMonth() === d.getMonth();
+      }).length;
+      months.push({ key, label: String(d.getMonth() + 1) + '/' + String(d.getFullYear()).slice(2), n });
+    }
+    const maxN = Math.max(1, ...months.map((m) => m.n));
+    const pad = { l: 30, r: 10, t: 12, b: 28 };
+    const iw = W - pad.l - pad.r;
+    const ih = H - pad.t - pad.b;
+    ctx.strokeStyle = '#233244';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad.l, pad.t);
+    ctx.lineTo(pad.l, pad.t + ih);
+    ctx.lineTo(W - pad.r, pad.t + ih);
+    ctx.stroke();
+    const step = iw / months.length;
+    months.forEach((m, i) => {
+      const h = (m.n / maxN) * ih;
+      const x = pad.l + i * step + step * 0.2;
+      const w = step * 0.6;
+      const y = pad.t + ih - h;
+      ctx.fillStyle = '#4aa3df';
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = '#8fa0b0';
+      ctx.font = '10px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      if (i % 2 === 0 || i === months.length - 1) {
+        ctx.fillText(m.label, x + w / 2, pad.t + ih + 8);
+      }
+      if (m.n > 0) {
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(String(m.n), x + w / 2, y - 2);
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
   // Global listeners
   // ------------------------------------------------------------------
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') window.closeAchievement && window.closeAchievement();
+    if (event.key !== 'Escape') return;
+    const wheel = $('#wheel-modal');
+    if (wheel && !wheel.classList.contains('hidden')) {
+      window.closeWheel && window.closeWheel();
+      return;
+    }
+    window.closeAchievement && window.closeAchievement();
   });
 
   document.addEventListener('DOMContentLoaded', () => {
@@ -1023,6 +1521,7 @@
       pollSyncStatus();
     }
     renderHistoryChart();
+    renderUnlockTimeline();
     applyAchFilter();
 
     const modal = $('#ach-modal');
