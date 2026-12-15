@@ -503,6 +503,16 @@ def dashboard(
         (x["name"] or "").lower(),
     ))
 
+    continue_game = None
+    for g in games:
+        if g.get("now_playing") and not game_metrics(g)["completed"]:
+            continue_game = {"appid": g["appid"], "name": g.get("name") or f"App {g['appid']}", "reason": "now_playing"}
+            break
+    if not continue_game:
+        for g in quick_wins:
+            continue_game = {"appid": g["appid"], "name": g.get("name") or f"App {g['appid']}", "reason": "almost_ready"}
+            break
+
     for w in wishlist:
         w["_genres"] = safe_json_loads(w.get("genres_json"), [])
 
@@ -533,6 +543,7 @@ def dashboard(
         completions=completions,
         quick_wins=quick_wins,
         profile_token=profile_token,
+        continue_game=continue_game,
     )
 
 

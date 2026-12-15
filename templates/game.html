@@ -1,7 +1,7 @@
 {% set title = game.name ~ ' — Steam Achievement Tracker' %}
 {% include '_head.html' %}
 
-<div class="breadcrumbs"><a href="/">← К дашборду</a></div>
+<div class="breadcrumbs"><a href="/">← К библиотеке</a></div>
 
 <section class="game-hero">
   <div class="game-hero-cover">
@@ -15,19 +15,19 @@
     <div class="game-hero-top">
       <h1 class="game-hero-title">{{ game.name }}</h1>
       <div class="badges">
-        {% if game.now_playing %}<span class="badge badge-blue" id="badge-now-playing">Прохожу сейчас</span>{% endif %}
+        {% if game.now_playing %}<span class="badge badge-blue" id="badge-now-playing">Сейчас прохожу</span>{% endif %}
         {% if (stats.total > 0 and stats.unlocked >= stats.total) or game.manual_completed %}<span class="badge badge-green">100%</span>{% endif %}
-        {% if stats.new_count %}<span class="badge badge-blue" title="Новые достижения с последней синхронизации">Новые: {{ stats.new_count }}</span>{% endif %}
+        {% if stats.new_count %}<span class="badge badge-blue" title="Новые достижения в последней синхронизации">Новые: {{ stats.new_count }}</span>{% endif %}
         {% if stats.remaining_hours is not none and stats.remaining > 0 %}<span class="badge badge-amber" title="Примерная оценка оставшегося времени">~{{ '%.1f'|format(stats.remaining_hours) }} ч до 100%</span>{% endif %}
       </div>
     </div>
     <div class="game-hero-meta muted">
       <span><strong>{{ '%.1f'|format((game.playtime_forever or 0) / 60) }}</strong> ч в игре</span>
       <span>·</span>
-      <span><strong>{{ stats.unlocked }}</strong> / <strong>{{ stats.total }}</strong> достижений (достижимых)</span>
+      <span><strong>{{ stats.unlocked }}</strong> / <strong>{{ stats.total }}</strong> достижений (достижимые)</span>
       {% if stats.totalRaw != stats.total %}
         <span>·</span>
-        <span title="Общий прогресс включая недостижимые">фактически: {{ stats.unlockedRaw }}/{{ stats.totalRaw }} ({{ '%.1f'|format(stats.rawPct) }}%)</span>
+        <span title="Общий прогресс включая недостижимые">Фактически: {{ stats.unlockedRaw }}/{{ stats.totalRaw }} ({{ '%.1f'|format(stats.rawPct) }}%)</span>
       {% endif %}
       {% if game.hltb_main_hours %}
         <span>·</span>
@@ -38,7 +38,7 @@
       {% endif %}
       {% if stats.remaining_hours is not none and stats.remaining > 0 %}
         <span>·</span>
-        <span title="Грубая оценка по текущему темпу">оценка остатка: ~<strong>{{ '%.1f'|format(stats.remaining_hours) }}</strong> ч</span>
+        <span title="Грубая оценка по текущему времени">Оценка остатка: ~<strong>{{ '%.1f'|format(stats.remaining_hours) }}</strong> ч</span>
       {% endif %}
     </div>
     {% if genres and genres|length %}
@@ -49,7 +49,7 @@
 
     <div class="game-progress-block">
       <div class="game-progress-labels">
-        <span>Прогресс (без недостижимых)</span>
+        <span>Общий прогресс игры (без недостижимых)</span>
         <span class="pct-num {% if stats.total>0 and stats.unlocked>=stats.total %}green{% endif %}">{{ '%.2f'|format(stats.pct) }}%</span>
       </div>
       <div class="progress-bar"><div class="progress-fill {% if stats.total>0 and stats.unlocked>=stats.total %}green{% endif %}" style="width:{{ [100, stats.pct]|min }}%"></div></div>
@@ -58,10 +58,10 @@
 
     <div class="game-actions">
       <button class="btn btn-primary btn-small" id="btn-now-playing" onclick="toggleNowPlaying({{ game.appid }})">
-        {{ 'Убрать из «Прохожу сейчас»' if game.now_playing else 'Отметить как «Прохожу сейчас»' }}
+        {{ 'Убрать из «Сейчас прохожу»' if game.now_playing else 'Отметить как «Сейчас прохожу»' }}
       </button>
       <button class="btn btn-ghost btn-small" id="btn-manual-complete" onclick="toggleManualComplete({{ game.appid }})">
-        {{ 'Снять отметку «Пройдена»' if game.manual_completed else 'Отметить как пройденную (вручную)' }}
+        {{ 'Снять отметку «пройдено»' if game.manual_completed else 'Отметить как пройдено (вручную)' }}
       </button>
       <button class="btn btn-ghost btn-small" onclick="refreshGuides({{ game.appid }})" id="btn-refresh-guides">Обновить гайды/лайфхаки</button>
       <a class="btn btn-ghost btn-small" href="https://store.steampowered.com/app/{{ game.appid }}" target="_blank" rel="noopener">Steam Store</a>
@@ -74,7 +74,7 @@
   <div class="panel-header">
     <div>
       <h2>Лента разблокировок</h2>
-      <p class="muted">Когда вы получали достижения в этой игре. Строится по локальным датам разблокировки.</p>
+      <p class="muted">Когда вы получали достижения в этой игре. Статистика по локальному времени разблокировки.</p>
     </div>
   </div>
   <div class="unlock-stats">
@@ -102,13 +102,13 @@
     <div>
       <h2>DLC / достижения DLC</h2>
       <p class="muted">
-        DLC из Steam Store. Привязка достижений к DLC эвристическая (Steam API не отдаёт её напрямую),
-        поэтому сомнительные случаи помечены «требует проверки».
+        DLC из Steam Store. Принадлежность достижений к DLC определяется эвристически (Steam API не отдаёт эту связь напрямую),
+        поэтому помеченные флаги лучше проверить вручную.
       </p>
     </div>
     {% if dlc_placeholders %}
       <button class="btn btn-ghost btn-small" onclick="refreshDlc({{ game.appid }})" id="btn-refresh-dlc">
-        Подгрузить названия DLC ({{ dlc_placeholders }})
+        Определить названия DLC ({{ dlc_placeholders }})
       </button>
     {% endif %}
   </div>
@@ -117,18 +117,18 @@
     <div class="dlc-group">
       <h3 class="dlc-group-title">DLC куплено / есть прогресс <span class="muted">({{ dlc_owned|length }})</span></h3>
       <div class="dlc-list">
-        {% if not dlc_owned %}<div class="muted small">Нет DLC, определённых как купленные.</div>{% endif %}
+        {% if not dlc_owned %}<div class="muted small">Нет DLC, помеченных как купленные.</div>{% endif %}
         {% for d in dlc_owned %}
           <div class="dlc-item dlc-item-block">
             <div class="dlc-item-head">
               <a href="https://store.steampowered.com/app/{{ d.dlc_appid }}" target="_blank" rel="noopener">{{ d.name }}</a>
               <span class="badge badge-green">Куплено</span>
-              {% if d.requires_check %}<span class="badge badge-amber">Требует проверки</span>{% endif %}
+              {% if d.requires_check %}<span class="badge badge-amber">Проверить вручную</span>{% endif %}
             </div>
             {% if d.related_names %}
               <div class="muted small">Связанные достижения: {{ d.related_names[:6]|join(', ') }}{% if d.related_names|length > 6 %} и ещё {{ d.related_names|length - 6 }}{% endif %}</div>
             {% else %}
-              <div class="muted small">Связанные достижения не найдены автоматически.</div>
+              <div class="muted small">Связанные достижения не определены автоматически.</div>
             {% endif %}
           </div>
         {% endfor %}
@@ -138,18 +138,18 @@
     <div class="dlc-group">
       <h3 class="dlc-group-title">DLC не куплено <span class="muted">({{ dlc_not_owned|length }})</span></h3>
       <div class="dlc-list">
-        {% if not dlc_not_owned %}<div class="muted small">Все определённые DLC куплены.</div>{% endif %}
+        {% if not dlc_not_owned %}<div class="muted small">Все известные DLC куплены.</div>{% endif %}
         {% for d in dlc_not_owned %}
           <div class="dlc-item dlc-item-block">
             <div class="dlc-item-head">
               <a href="https://store.steampowered.com/app/{{ d.dlc_appid }}" target="_blank" rel="noopener">{{ d.name }}</a>
               <span class="badge badge-dim">Не куплено</span>
-              {% if d.requires_check %}<span class="badge badge-amber">Требует проверки</span>{% endif %}
+              {% if d.requires_check %}<span class="badge badge-amber">Проверить вручную</span>{% endif %}
             </div>
             {% if d.related_names %}
               <div class="muted small">Связанные достижения: {{ d.related_names[:6]|join(', ') }}{% if d.related_names|length > 6 %} и ещё {{ d.related_names|length - 6 }}{% endif %}</div>
             {% else %}
-              <div class="muted small">Связанные достижения не найдены автоматически.</div>
+              <div class="muted small">Связанные достижения не определены автоматически.</div>
             {% endif %}
           </div>
         {% endfor %}
@@ -159,16 +159,16 @@
 
   {% if dlc_unknown %}
     <div class="dlc-unknown">
-      <h3 class="dlc-group-title">DLC — требует проверки <span class="muted">({{ dlc_unknown|length }})</span></h3>
+      <h3 class="dlc-group-title">DLC — проверить вручную <span class="muted">({{ dlc_unknown|length }})</span></h3>
       <div class="dlc-list">
         {% for d in dlc_unknown %}
           <div class="dlc-item dlc-item-block">
             <div class="dlc-item-head">
               <a href="https://store.steampowered.com/app/{{ d.dlc_appid }}" target="_blank" rel="noopener">{{ d.name }}</a>
-              <span class="badge badge-amber">Требует проверки</span>
+              <span class="badge badge-amber">Проверить вручную</span>
             </div>
             <div class="muted small">
-              Владение и связь с достижениями не определяются однозначно.
+              Владелец по достижениям не определён достоверно.
               {% if d.related_names %}Возможные достижения: {{ d.related_names[:6]|join(', ') }}.{% endif %}
             </div>
           </div>
@@ -183,7 +183,7 @@
   <div class="panel-header">
     <div>
       <h2>Достижения</h2>
-      <p class="muted">Нажмите на достижение, чтобы открыть карточку: гайд (RU/EN), лайфхаки, чек-лист, скриншоты. Гайд ищется автоматически при открытии карточки.</p>
+      <p class="muted">Нажмите на достижение, чтобы открыть инструкцию: зачем нужно, шаги, лайфхаки, чек-лист и скриншоты. Гайд ищется автоматически при открытии карточки.</p>
     </div>
     <div class="ach-controls">
       <label class="filter">
@@ -198,7 +198,7 @@
       </label>
       <label class="filter check"><input type="checkbox" id="filter-remaining" onchange="applyAchFilter()"> <span>Только оставшиеся</span></label>
       <label class="filter check"><input type="checkbox" id="filter-new" onchange="applyAchFilter()"> <span>Только новые</span></label>
-      <label class="filter check"><input type="checkbox" id="filter-unachievable" checked onchange="applyAchFilter()"> <span>Показать недостижимые</span></label>
+      <label class="filter check"><input type="checkbox" id="filter-unachievable" checked onchange="applyAchFilter()"> <span>Показывать недостижимые</span></label>
       <span class="muted small" id="ach-count"></span>
     </div>
   </div>
@@ -235,8 +235,8 @@
             {% if a.is_new %}<span class="badge badge-blue">Новое</span>{% endif %}
             {% if a.hidden %}<span class="badge badge-dim">Скрытое</span>{% endif %}
             {% if a.rarity_percent is not none %}
-              {% if a.rarity_percent < 1 %}<span class="badge badge-red" title="Глобальная редкость по Steam">&lt;1% редко</span>
-              {% elif a.rarity_percent < 5 %}<span class="badge badge-amber" title="Глобальная редкость по Steam">{{ '%.2f'|format(a.rarity_percent) }}% редко</span>
+              {% if a.rarity_percent < 1 %}<span class="badge badge-red" title="Глобальная редкость по Steam">&lt;1% редкое</span>
+              {% elif a.rarity_percent < 5 %}<span class="badge badge-amber" title="Глобальная редкость по Steam">{{ '%.2f'|format(a.rarity_percent) }}% редкое</span>
               {% else %}<span class="badge badge-dim" title="Глобальная редкость по Steam">{{ '%.1f'|format(a.rarity_percent) }}%</span>{% endif %}
             {% endif %}
             {% if hasGuide %}<span class="badge badge-green">Гайд</span>{% else %}<span class="badge badge-dim"{% if a.guide_reason %} title="{{ a.guide_reason }}"{% endif %}>Нет гайда</span>{% endif %}
@@ -269,7 +269,7 @@
 
     <div class="modal-body">
       <div class="modal-section">
-        <div class="modal-section-title">Описание</div>
+        <div class="modal-section-title">Условие / зачем нужно</div>
         <div id="m-desc" class="m-desc"></div>
         <button id="m-spoiler-btn" class="btn btn-ghost btn-small hidden" onclick="toggleSpoiler()">Показать спойлер</button>
         <div id="m-dlc" class="muted small" style="margin-top:10px;"></div>
@@ -277,21 +277,29 @@
 
       <div class="modal-section">
         <div class="modal-section-title-row">
-          <div class="modal-section-title">Гайд</div>
+          <div class="modal-section-title">Как выполнить</div>
           <div class="tabs">
             <button class="tab active" id="tab-ru" onclick="switchGuideTab('ru')">RU</button>
             <button class="tab" id="tab-en" onclick="switchGuideTab('en')">EN</button>
           </div>
         </div>
-        <div id="m-guide-ru" class="guide-box"></div>
-        <div id="m-guide-en" class="guide-box hidden"></div>
+
+        <details class="howto" open>
+          <summary class="howto-summary">Шаги и инструкция</summary>
+          <div class="howto-body">
+            <div id="m-guide-ru" class="guide-box"></div>
+            <div id="m-guide-en" class="guide-box hidden"></div>
+            <div class="howto-note"><strong>Когда считать выполненным:</strong> Steam отмечает достижение как полученное после выполнения условия в игре. Если прогресс не появился, перезапустите игру и синхронизируйте данные.</div>
+          </div>
+        </details>
+
         <div id="m-guide-source" class="muted small" style="margin-top:8px;"></div>
 
         <div class="ai-guide-actions">
-          <button class="btn btn-ghost btn-small" id="btn-refetch-guide" title="Проигнорировать кэш и найти гайд заново" onclick="retryGuide()">↻ Переискать гайд</button>
-          <button class="btn btn-ghost btn-small" id="btn-translate-guide" title="Перевести гайд на русский через локальную модель" onclick="translateGuideToRussian()">🇷🇺 Перевести на русский</button>
-          <button class="btn btn-ghost btn-small" id="btn-ai-guide" onclick="improveGuideWithAI()">✨ Собрать гайд (ИИ)</button>
-          <span class="muted small">«Переискать гайд» обновляет закэшированный результат. Локальная модель переведёт гайд или соберёт один из нескольких источников (без авто-сохранения).</span>
+          <button class="btn btn-ghost btn-small" id="btn-refetch-guide" title="Повторно искать гайд в сети" onclick="retryGuide()">🔄 Перепоискать гайд</button>
+          <button class="btn btn-ghost btn-small" id="btn-translate-guide" title="Перевести гайд на русский понятным языком" onclick="translateGuideToRussian()">Перевести на русский</button>
+          <button class="btn btn-ghost btn-small" id="btn-ai-guide" onclick="improveGuideWithAI()">✨ Улучшить гайд (ИИ)</button>
+          <span class="muted small">Перепоиск обходит недавний результат «не найдено». ИИ-черновик можно проверить перед сохранением (без авто-применения).</span>
         </div>
         <div id="m-ai-guide-wrap" class="ai-guide-draft hidden">
           <div class="ai-guide-draft-head">
@@ -321,17 +329,21 @@
       </div>
 
       <div class="modal-section">
-        <div class="modal-section-title">Лайфхаки / как выполнить быстрее</div>
-        <div id="m-lifehacks" class="lifehacks"></div>
-        <details style="margin-top:10px;">
-          <summary class="muted small">Добавить лайфхак вручную</summary>
-          <div class="manual-edit-grid">
-            <label class="field"><span class="label">Текст лайфхака</span><textarea class="input textarea" id="new-hack-text" rows="3" placeholder="Что сделать, чтобы быстрее получить достижение..."></textarea></label>
-            <label class="field"><span class="label">Источник</span><input class="input" id="new-hack-source" type="text" placeholder="Reddit / Steam Guide / wiki / ..."></label>
-            <label class="field"><span class="label">URL</span><input class="input" id="new-hack-url" type="text" placeholder="https://..."></label>
-            <label class="filter check"><input type="checkbox" id="new-hack-risky"> <span>Может отключить получение достижения (читы/консоль/моды)</span></label>
-            <label class="filter check"><input type="checkbox" id="new-hack-outdated"> <span>Возможно неактуально (после патча)</span></label>
-            <button class="btn btn-primary btn-small" onclick="addLifehackManual()">Добавить лайфхак</button>
+        <details class="howto">
+          <summary class="howto-summary">Лайфхаки / как выполнить быстрее</summary>
+          <div class="howto-body">
+            <div id="m-lifehacks" class="lifehacks"></div>
+            <details style="margin-top:10px;">
+              <summary class="muted small">Добавить лайфхак вручную</summary>
+              <div class="manual-edit-grid">
+                <label class="field"><span class="label">Текст лайфхака</span><textarea class="input textarea" id="new-hack-text" rows="3" placeholder="Что сделать, чтобы быстрее получить достижение..."></textarea></label>
+                <label class="field"><span class="label">Источник</span><input class="input" id="new-hack-source" type="text" placeholder="Reddit / Steam Guide / wiki / ..."></label>
+                <label class="field"><span class="label">URL</span><input class="input" id="new-hack-url" type="text" placeholder="https://..."></label>
+                <label class="filter check"><input type="checkbox" id="new-hack-risky"> <span>Может повлиять на получение (читы/консоль/моды)</span></label>
+                <label class="filter check"><input type="checkbox" id="new-hack-outdated"> <span>Возможно устарело (после патча)</span></label>
+                <button class="btn btn-primary btn-small" onclick="addLifehackManual()">Добавить лайфхак</button>
+              </div>
+            </details>
           </div>
         </details>
       </div>
@@ -350,23 +362,31 @@
       </div>
 
       <div class="modal-section">
-        <div class="modal-section-title">Скриншоты</div>
-        <div id="m-screenshots" class="screenshots"></div>
-        <div class="upload-row">
-          <input type="file" id="screenshot-file" accept="image/png,image/jpeg,image/webp" class="input">
-          <button class="btn btn-ghost btn-small" onclick="uploadScreenshot()">Загрузить скриншот</button>
-        </div>
-        <div class="muted small">Можно загрузить свой скриншот (PNG/JPEG/WEBP, до 5 МБ). Скриншоты из гайдов подтягиваются автоматически, когда доступны.</div>
+        <details class="howto">
+          <summary class="howto-summary">Скриншоты и примеры</summary>
+          <div class="howto-body">
+            <div id="m-screenshots" class="screenshots"></div>
+            <div class="upload-row">
+              <input type="file" id="screenshot-file" accept="image/png,image/jpeg,image/webp" class="input">
+              <button class="btn btn-ghost btn-small" onclick="uploadScreenshot()">Загрузить скриншот</button>
+            </div>
+            <div class="muted small">Можно загрузить свой скриншот (PNG/JPEG/WEBP, до 5 МБ). Скриншоты не влияют на гайды автоматически, они только помогают.</div>
+          </div>
+        </details>
       </div>
 
       <div class="modal-section">
-        <div class="modal-section-title">Статус / недостижимость</div>
-        <div class="manual-edit-grid">
-          <label class="filter check"><input type="checkbox" id="m-unachievable"> <span>Пометить как недостижимое</span></label>
-          <label class="field"><span class="label">Причина (почему нельзя получить)</span><input class="input" id="m-unachievable-reason" type="text" placeholder="Напр.: серверы закрыты / убрано патчем / сезонное событие"></label>
-          <button class="btn btn-ghost btn-small" onclick="saveUnachievable()">Сохранить статус</button>
-        </div>
-        <div class="muted small" style="margin-top:8px;">Недостижимые достижения не учитываются в % прохождения (но общий факт получения отображается отдельно).</div>
+        <details class="howto">
+          <summary class="howto-summary">Статус / недостижимость</summary>
+          <div class="howto-body">
+            <div class="manual-edit-grid">
+              <label class="filter check"><input type="checkbox" id="m-unachievable"> <span>Пометить как недостижимое</span></label>
+              <label class="field"><span class="label">Причина (почему нельзя получить)</span><input class="input" id="m-unachievable-reason" type="text" placeholder="напр.: серверы закрыты / обновление сломало / баг игры"></label>
+              <button class="btn btn-ghost btn-small" onclick="saveUnachievable()">Сохранить статус</button>
+            </div>
+            <div class="muted small" style="margin-top:8px;">Недостижимые достижения не считаются в % прохождения (но общий факт получения отображается отдельно).</div>
+          </div>
+        </details>
       </div>
     </div>
   </div>

@@ -13,9 +13,23 @@
 <header class="topbar">
   <div class="topbar-inner">
     <a class="brand" href="/">
-      <span class="brand-icon">🏆</span>
-      <span class="brand-text">Steam Achievements</span>
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M7 7.5h10v2.2c0 2.8-2.2 5-5 5s-5-2.2-5-5V7.5Z" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M9 17h6M10.2 14.7V17M13.8 14.7V17M7 8.5H5.5v1.8c0 1.2 1 2.2 2.2 2.2H8M17 8.5h1.5v1.8c0 1.2-1 2.2-2.2 2.2H16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+      </span>
+      <span class="brand-text">Achievement Tracker</span>
     </a>
+
+    {% if current_user %}
+    <nav class="topnav" aria-label="Разделы">
+      <a class="topnav-link" href="/#library">Библиотека</a>
+      <a class="topnav-link" href="/#wishlist-section">Wishlist</a>
+      <a class="topnav-link" href="/#stats-section">Статистика</a>
+    </nav>
+    {% endif %}
+
     <div class="topbar-right">
       {% if current_user %}
         <div class="user-chip" title="{{ current_user.steam_id }}">
@@ -27,6 +41,8 @@
         <form method="post" action="/logout" class="inline-form">
           <button type="submit" class="btn btn-ghost btn-small">Выйти</button>
         </form>
+      {% else %}
+        <a class="btn btn-ghost btn-small" href="/login">Войти</a>
       {% endif %}
     </div>
   </div>
